@@ -46,16 +46,13 @@ class SpeechRecognizerHelper(private val context: Context) {
                 _isListening.value = false
                 val message = when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH -> "音声が聞き取れませんでした"
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "音声入力タイムアウト"
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "音声入力がタイムアウトしました"
                     SpeechRecognizer.ERROR_AUDIO -> "録音エラー"
                     SpeechRecognizer.ERROR_NETWORK -> "ネットワークエラー"
                     SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "マイク権限がありません"
                     else -> "音声認識エラー ($error)"
                 }
-                // Only report non-silent errors
-                if (error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-                    onErrorMsg(message)
-                }
+                onErrorMsg(message)
             }
 
             override fun onResults(results: Bundle?) {

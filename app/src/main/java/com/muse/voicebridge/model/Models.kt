@@ -83,5 +83,9 @@ data class ServiceUiState(
     val thinking: Boolean = false,
     val lastSubtitle: String = "",
     val lastEventTimeText: String = "-",
+    val lastHeartbeatTimeText: String = "-",
+    val queuedCount: Int = 0,
+    val phoneOnline: Boolean = false,
+    val pcOnline: Boolean = false,
     val logs: List<LogMessage> = emptyList()
 )

@@ -7,7 +7,9 @@ import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -16,13 +18,18 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -31,12 +38,18 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -46,6 +59,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -60,23 +74,33 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.navigationevent.NavigationEventInfo
+import androidx.navigationevent.compose.NavigationBackHandler
+import androidx.navigationevent.compose.rememberNavigationEventState
 import com.muse.voicebridge.api.BridgeApiClient
 import com.muse.voicebridge.bus.BridgeEventBus
 import com.muse.voicebridge.data.ProfileStore
 import com.muse.voicebridge.model.ConnectionProfile
 import com.muse.voicebridge.model.ConnectionStatus
 import com.muse.voicebridge.model.LogMessage
+import com.muse.voicebridge.model.ServiceUiState
 import com.muse.voicebridge.service.MuseBridgeService
 import com.muse.voicebridge.speech.SpeechRecognizerHelper
+import com.muse.voicebridge.ui.theme.MuseVoiceBridgeTheme
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -85,20 +109,18 @@ class MainActivity : ComponentActivity() {
 
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { /* Permission result */ }
-
-    private var onAudioPermissionGranted: (() -> Unit)? = null
-    private val audioPermLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
     ) { isGranted ->
-        if (isGranted) {
-            onAudioPermissionGranted?.invoke()
-        } else {
-            Toast.makeText(this, "マイクの使用許可が必要です", Toast.LENGTH_SHORT).show()
+        if (!isGranted) {
+            Toast.makeText(
+                this,
+                "通知許可がないため常駐ステータス通知が表示されません",
+                Toast.LENGTH_SHORT
+            ).show()
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
         speechHelper = SpeechRecognizerHelper(this)
@@ -112,25 +134,21 @@ class MainActivity : ComponentActivity() {
         }
 
         val store = ProfileStore(applicationContext)
-        startBridgeService(MuseBridgeService.ACTION_START)
+        if (savedInstanceState == null) {
+            startBridgeService(MuseBridgeService.ACTION_START)
+        }
 
         setContent {
-            MaterialTheme {
-                Surface(modifier = Modifier.fillMaxSize()) {
+            MuseVoiceBridgeTheme {
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = MaterialTheme.colorScheme.background
+                ) {
                     MainScreen(
                         store = store,
                         speechHelper = speechHelper,
-                        onRequestAudioPermission = { onGranted ->
-                            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-                                == PackageManager.PERMISSION_GRANTED
-                            ) {
-                                onGranted()
-                            } else {
-                                onAudioPermissionGranted = onGranted
-                                audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                            }
-                        },
-                        onServiceAction = { action -> startBridgeService(action) }
+                        onServiceAction = { action -> startBridgeService(action) },
+                        onExitApp = { exitApplicationCompletely() }
                     )
                 }
             }
@@ -139,6 +157,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         speechHelper.destroy()
+        if (isFinishing && !isChangingConfigurations) {
+            stopService(Intent(this, MuseBridgeService::class.java))
+        }
         super.onDestroy()
     }
 
@@ -150,22 +171,29 @@ class MainActivity : ComponentActivity() {
             startService(intent)
         }
     }
+
+    private fun exitApplicationCompletely() {
+        stopService(Intent(this, MuseBridgeService::class.java))
+        finishAndRemoveTask()
+    }
 }
 
 @Composable
 private fun MainScreen(
     store: ProfileStore,
     speechHelper: SpeechRecognizerHelper,
-    onRequestAudioPermission: (() -> Unit) -> Unit,
-    onServiceAction: (String) -> Unit
+    onServiceAction: (String) -> Unit,
+    onExitApp: () -> Unit
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val uiState by BridgeEventBus.uiState.collectAsState()
     val isListening by speechHelper.isListening.collectAsState()
 
-    var showSettingsDialog by remember { mutableStateOf(false) }
-    var autoSendSpeech by remember { mutableStateOf(true) }
-    var inputText by remember { mutableStateOf("") }
+    var showSettingsDialog by rememberSaveable { mutableStateOf(false) }
+    var showExitDialog by rememberSaveable { mutableStateOf(false) }
+    var autoSendSpeech by rememberSaveable { mutableStateOf(true) }
+    var inputText by rememberSaveable { mutableStateOf("") }
     var isSending by remember { mutableStateOf(false) }
 
     fun sendTalkMessage(textToSend: String) {
@@ -192,12 +220,50 @@ private fun MainScreen(
         }
     }
 
+    fun startSpeechCapture() {
+        onServiceAction(MuseBridgeService.ACTION_STOP_PLAYBACK)
+        speechHelper.startListening(
+            onPartialResult = { partial ->
+                inputText = partial
+            },
+            onFinalResult = { finalResult ->
+                inputText = finalResult
+                if (autoSendSpeech && finalResult.isNotBlank()) {
+                    sendTalkMessage(finalResult)
+                }
+            },
+            onErrorMsg = { err ->
+                BridgeEventBus.addLog("system", "音声認識: $err")
+            }
+        )
+    }
+
+    val audioPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { isGranted ->
+        if (isGranted) {
+            startSpeechCapture()
+        } else {
+            Toast.makeText(context, "マイクの使用許可が必要です", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val backState = rememberNavigationEventState(currentInfo = NavigationEventInfo.None)
+    NavigationBackHandler(
+        state = backState,
+        isBackEnabled = !showSettingsDialog && !showExitDialog,
+        onBackCompleted = { showExitDialog = true }
+    )
+
     Column(modifier = Modifier.fillMaxSize()) {
         // Top Header
         TopHeaderBar(
             uiState = uiState,
             autoSendSpeech = autoSendSpeech,
             onToggleAutoSend = { autoSendSpeech = it },
+            onToggleMute = { onServiceAction(MuseBridgeService.ACTION_TOGGLE_MUTE) },
+            onStopPlayback = { onServiceAction(MuseBridgeService.ACTION_STOP_PLAYBACK) },
+            onReconnect = { onServiceAction(MuseBridgeService.ACTION_RECONNECT) },
             onSelectVoice = { presetId ->
                 scope.launch {
                     val profile = store.getActiveProfile()
@@ -210,7 +276,8 @@ private fun MainScreen(
                     }
                 }
             },
-            onOpenSettings = { showSettingsDialog = true }
+            onOpenSettings = { showSettingsDialog = true },
+            onRequestExit = { showExitDialog = true }
         )
 
         // Conversation Log Area
@@ -218,6 +285,7 @@ private fun MainScreen(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
                 .padding(horizontal = 12.dp)
         ) {
             ChatLogView(logs = uiState.logs)
@@ -237,22 +305,12 @@ private fun MainScreen(
                 if (isListening) {
                     speechHelper.stopListening()
                 } else {
-                    onRequestAudioPermission {
-                        onServiceAction(MuseBridgeService.ACTION_STOP_PLAYBACK)
-                        speechHelper.startListening(
-                            onPartialResult = { partial ->
-                                inputText = partial
-                            },
-                            onFinalResult = { finalResult ->
-                                inputText = finalResult
-                                if (autoSendSpeech && finalResult.isNotBlank()) {
-                                    sendTalkMessage(finalResult)
-                                }
-                            },
-                            onErrorMsg = { err ->
-                                BridgeEventBus.addLog("system", "音声認識: $err")
-                            }
-                        )
+                    if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
+                        == PackageManager.PERMISSION_GRANTED
+                    ) {
+                        startSpeechCapture()
+                    } else {
+                        audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
                     }
                 }
             },
@@ -270,15 +328,29 @@ private fun MainScreen(
             onServiceAction = onServiceAction
         )
     }
+
+    if (showExitDialog) {
+        ExitConfirmDialog(
+            onConfirmExit = {
+                showExitDialog = false
+                onExitApp()
+            },
+            onDismiss = { showExitDialog = false }
+        )
+    }
 }
 
 @Composable
 private fun TopHeaderBar(
-    uiState: com.muse.voicebridge.model.ServiceUiState,
+    uiState: ServiceUiState,
     autoSendSpeech: Boolean,
     onToggleAutoSend: (Boolean) -> Unit,
+    onToggleMute: () -> Unit,
+    onStopPlayback: () -> Unit,
+    onReconnect: () -> Unit,
     onSelectVoice: (String) -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onRequestExit: () -> Unit
 ) {
     val statusColor = when (uiState.status) {
         ConnectionStatus.CONNECTED -> Color(0xFF2E7D32)
@@ -293,13 +365,22 @@ private fun TopHeaderBar(
         shadowElevation = 2.dp,
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(modifier = Modifier.padding(12.dp)) {
+        Column(
+            modifier = Modifier
+                .windowInsetsPadding(
+                    WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                )
+                .padding(horizontal = 12.dp, vertical = 8.dp)
+        ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
                     Box(
                         modifier = Modifier
                             .size(12.dp)
@@ -311,12 +392,70 @@ private fun TopHeaderBar(
                         text = if (uiState.thinking) "考え中…" else uiState.statusDetail,
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 15.sp
+                        fontSize = 15.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
-                IconButton(onClick = onOpenSettings) {
-                    Icon(Icons.Default.Settings, contentDescription = "設定")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = onToggleMute,
+                        colors = IconButtonDefaults.iconButtonColors(
+                            containerColor = if (uiState.localMuted) {
+                                MaterialTheme.colorScheme.errorContainer
+                            } else {
+                                Color.Transparent
+                            },
+                            contentColor = if (uiState.localMuted) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            }
+                        )
+                    ) {
+                        Icon(
+                            imageVector = if (uiState.localMuted) {
+                                Icons.AutoMirrored.Filled.VolumeOff
+                            } else {
+                                Icons.AutoMirrored.Filled.VolumeUp
+                            },
+                            contentDescription = if (uiState.localMuted) "ミュート解除" else "ミュート"
+                        )
+                    }
+
+                    IconButton(
+                        onClick = onStopPlayback,
+                        enabled = uiState.isPlaying,
+                        colors = IconButtonDefaults.iconButtonColors(
+                            containerColor = if (uiState.isPlaying) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                Color.Transparent
+                            },
+                            contentColor = if (uiState.isPlaying) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Stop,
+                            contentDescription = "再生停止"
+                        )
+                    }
+
+                    IconButton(onClick = onOpenSettings) {
+                        Icon(Icons.Default.Settings, contentDescription = "設定")
+                    }
+
+                    IconButton(onClick = onRequestExit) {
+                        Icon(
+                            imageVector = Icons.Default.PowerSettingsNew,
+                            contentDescription = "アプリ終了"
+                        )
+                    }
                 }
             }
 
@@ -327,35 +466,46 @@ private fun TopHeaderBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                // Voice selector dropdown chip
-                Box {
-                    val currentLabel = uiState.availableVoicePresets.firstOrNull { it.id == uiState.currentVoice }?.label
-                        ?: uiState.currentVoice
-                    FilterChip(
-                        selected = true,
-                        onClick = { voiceMenuExpanded = true },
-                        label = { Text("声: $currentLabel", fontSize = 12.sp) }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    PlaybackStatusBadge(
+                        uiState = uiState,
+                        onReconnect = onReconnect
                     )
 
-                    DropdownMenu(
-                        expanded = voiceMenuExpanded,
-                        onDismissRequest = { voiceMenuExpanded = false }
-                    ) {
-                        uiState.availableVoicePresets.forEach { preset ->
-                            DropdownMenuItem(
-                                text = { Text(preset.label) },
-                                onClick = {
-                                    voiceMenuExpanded = false
-                                    onSelectVoice(preset.id)
-                                }
-                            )
+                    // Voice selector dropdown chip
+                    Box {
+                        val currentLabel = uiState.availableVoicePresets
+                            .firstOrNull { it.id == uiState.currentVoice }?.label
+                            ?: uiState.currentVoice
+                        FilterChip(
+                            selected = true,
+                            onClick = { voiceMenuExpanded = true },
+                            label = { Text("声: $currentLabel", fontSize = 12.sp) }
+                        )
+
+                        DropdownMenu(
+                            expanded = voiceMenuExpanded,
+                            onDismissRequest = { voiceMenuExpanded = false }
+                        ) {
+                            uiState.availableVoicePresets.forEach { preset ->
+                                DropdownMenuItem(
+                                    text = { Text(preset.label) },
+                                    onClick = {
+                                        voiceMenuExpanded = false
+                                        onSelectVoice(preset.id)
+                                    }
+                                )
+                            }
                         }
                     }
                 }
 
                 // Auto Send Switch
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("音声自動送信", fontSize = 12.sp)
+                    Text("自動送信", fontSize = 12.sp)
                     Spacer(modifier = Modifier.width(6.dp))
                     Switch(
                         checked = autoSendSpeech,
@@ -363,9 +513,110 @@ private fun TopHeaderBar(
                     )
                 }
             }
+
+            // Diagnostics line: route target, queue count, last heartbeat
+            val routeLabel = when (uiState.routeTarget) {
+                "phone" -> "スマホ"
+                "pc" -> "PC"
+                "none" -> "ミュート"
+                else -> "-"
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "出力先: $routeLabel",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "待機: ${uiState.queuedCount}件",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "HB: ${uiState.lastHeartbeatTimeText}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
     }
 }
+
+@Composable
+private fun PlaybackStatusBadge(
+    uiState: ServiceUiState,
+    onReconnect: () -> Unit
+) {
+    val (label, containerColor, contentColor, clickableReconnect) = when {
+        uiState.status == ConnectionStatus.DISCONNECTED -> Quad(
+            "停止・再接続",
+            MaterialTheme.colorScheme.errorContainer,
+            MaterialTheme.colorScheme.onErrorContainer,
+            true
+        )
+        uiState.localMuted -> Quad(
+            "ミュート中",
+            MaterialTheme.colorScheme.errorContainer,
+            MaterialTheme.colorScheme.onErrorContainer,
+            false
+        )
+        uiState.isPlaying -> Quad(
+            "再生中",
+            MaterialTheme.colorScheme.primaryContainer,
+            MaterialTheme.colorScheme.onPrimaryContainer,
+            false
+        )
+        uiState.thinking -> Quad(
+            "思考中",
+            MaterialTheme.colorScheme.tertiaryContainer,
+            MaterialTheme.colorScheme.onTertiaryContainer,
+            false
+        )
+        else -> Quad(
+            "待機中",
+            MaterialTheme.colorScheme.surfaceVariant,
+            MaterialTheme.colorScheme.onSurfaceVariant,
+            false
+        )
+    }
+
+    if (clickableReconnect) {
+        Surface(
+            onClick = onReconnect,
+            color = containerColor,
+            shape = RoundedCornerShape(12.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = contentColor,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+            )
+        }
+    } else {
+        Surface(
+            color = containerColor,
+            shape = RoundedCornerShape(12.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = contentColor,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+            )
+        }
+    }
+}
+
+private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
 @Composable
 private fun ChatLogView(logs: List<LogMessage>) {
@@ -407,7 +658,7 @@ private fun ChatLogItem(log: LogMessage) {
                         Text(
                             log.timestampText,
                             style = MaterialTheme.typography.labelSmall,
-                            color = Color.Gray,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.align(Alignment.End)
                         )
                     }
@@ -432,7 +683,7 @@ private fun ChatLogItem(log: LogMessage) {
                         Text(
                             log.timestampText,
                             style = MaterialTheme.typography.labelSmall,
-                            color = Color.Gray,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.align(Alignment.End)
                         )
                     }
@@ -466,7 +717,7 @@ private fun ChatLogItem(log: LogMessage) {
 private fun BottomInputBar(
     inputText: String,
     onInputTextChange: (String) -> Unit,
-    uiState: com.muse.voicebridge.model.ServiceUiState,
+    uiState: ServiceUiState,
     isListening: Boolean,
     isSending: Boolean,
     onSelectChannel: (String) -> Unit,
@@ -480,7 +731,13 @@ private fun BottomInputBar(
         shadowElevation = 8.dp,
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(modifier = Modifier.padding(8.dp)) {
+        Column(
+            modifier = Modifier
+                .windowInsetsPadding(
+                    WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+                )
+                .padding(8.dp)
+        ) {
             if (uiState.availableChannels.size > 1) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -488,7 +745,8 @@ private fun BottomInputBar(
                 ) {
                     Text("窓口: ", fontSize = 12.sp)
                     Box {
-                        val currentLabel = uiState.availableChannels.firstOrNull { it.id == uiState.selectedChannel }?.label
+                        val currentLabel = uiState.availableChannels
+                            .firstOrNull { it.id == uiState.selectedChannel }?.label
                             ?: uiState.selectedChannel
                         TextButton(onClick = { channelMenuExpanded = true }) {
                             Text(currentLabel, fontSize = 12.sp)
@@ -548,28 +806,29 @@ private fun BottomInputBar(
                 Spacer(modifier = Modifier.width(6.dp))
 
                 // Send Button
+                val canSend = inputText.isNotBlank() && !uiState.thinking && !isSending
                 IconButton(
                     onClick = onSendClick,
-                    enabled = inputText.isNotBlank() && !uiState.thinking && !isSending,
+                    enabled = canSend,
                     modifier = Modifier
                         .background(
-                            if (inputText.isNotBlank() && !uiState.thinking && !isSending)
-                                MaterialTheme.colorScheme.primary
-                            else Color.LightGray,
+                            if (canSend) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.surfaceVariant,
                             CircleShape
                         )
                 ) {
                     if (uiState.thinking || isSending) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(20.dp),
-                            color = Color.White,
+                            color = MaterialTheme.colorScheme.primary,
                             strokeWidth = 2.dp
                         )
                     } else {
                         Icon(
-                            imageVector = Icons.Default.Send,
+                            imageVector = Icons.AutoMirrored.Filled.Send,
                             contentDescription = "送信",
-                            tint = Color.White
+                            tint = if (canSend) MaterialTheme.colorScheme.onPrimary
+                            else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
@@ -581,7 +840,7 @@ private fun BottomInputBar(
 @Composable
 private fun SettingsDialog(
     store: ProfileStore,
-    uiState: com.muse.voicebridge.model.ServiceUiState,
+    uiState: ServiceUiState,
     onDismiss: () -> Unit,
     onServiceAction: (String) -> Unit
 ) {
@@ -596,6 +855,9 @@ private fun SettingsDialog(
     var editToken by remember(selectedProfile?.id, selectedProfile?.token) {
         mutableStateOf(selectedProfile?.token ?: "")
     }
+    var tokenVisible by remember { mutableStateOf(false) }
+
+    val isUrlValid = editUrl.isBlank() || BridgeApiClient.isValidBaseUrl(editUrl)
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -608,7 +870,12 @@ private fun SettingsDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text("状態: ${uiState.status.name} (${uiState.statusDetail})")
-                Text("ルーティング: ${uiState.routeTarget} / 再生中: ${if (uiState.isPlaying) "はい" else "いいえ"}")
+                Text(
+                    "出力先: ${uiState.routeTarget} / 再生中: ${if (uiState.isPlaying) "はい" else "いいえ"} / 待機: ${uiState.queuedCount}件"
+                )
+                Text(
+                    "最終HB: ${uiState.lastHeartbeatTimeText} / PC: ${if (uiState.pcOnline) "ON" else "OFF"} / スマホ: ${if (uiState.phoneOnline) "ON" else "OFF"}"
+                )
 
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Button(onClick = { onServiceAction(MuseBridgeService.ACTION_RECONNECT) }) {
@@ -643,6 +910,10 @@ private fun SettingsDialog(
                         value = editUrl,
                         onValueChange = { editUrl = it },
                         label = { Text("接続先 URL") },
+                        isError = !isUrlValid,
+                        supportingText = if (!isUrlValid) {
+                            { Text("http:// または https:// から始まる有効なURLを入力してください") }
+                        } else null,
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -651,6 +922,15 @@ private fun SettingsDialog(
                         onValueChange = { editToken = it },
                         label = { Text("phone_token") },
                         singleLine = true,
+                        visualTransformation = if (tokenVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { tokenVisible = !tokenVisible }) {
+                                Icon(
+                                    imageVector = if (tokenVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (tokenVisible) "トークンを隠す" else "トークンを表示"
+                                )
+                            }
+                        },
                         modifier = Modifier.fillMaxWidth()
                     )
                     Button(
@@ -668,6 +948,7 @@ private fun SettingsDialog(
                                 onDismiss()
                             }
                         },
+                        enabled = editUrl.isNotBlank() && BridgeApiClient.isValidBaseUrl(editUrl),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text("保存して再接続")
@@ -678,6 +959,36 @@ private fun SettingsDialog(
         confirmButton = {
             TextButton(onClick = onDismiss) {
                 Text("閉じる")
+            }
+        }
+    )
+}
+
+@Composable
+private fun ExitConfirmDialog(
+    onConfirmExit: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("アプリを終了") },
+        text = {
+            Text("アプリを終了し、音声ブリッジサービスを完全に停止します。\n（PC側のステータスは変更されません）")
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirmExit,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError
+                )
+            ) {
+                Text("終了する")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("キャンセル")
             }
         }
     )
