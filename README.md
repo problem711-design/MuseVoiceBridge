@@ -2,6 +2,8 @@
 
 Windows PC 上で稼働する「Muse Live2D Bridge v3」（Port 8767）と連携し、スマホ側でバックグラウンド音声再生、チャット対話、マイク音声入力、ボイス切替を行う Android アプリケーションです。
 
+詳細な開発ロードマップおよび将来フェーズの計画については [ROADMAP.md](ROADMAP.md) をご参照ください。
+
 ---
 
 ## 📱 主な機能仕様
@@ -66,6 +68,7 @@ MuseVoiceBridge/
 ├── build.gradle.kts                             # ルートビルド設定
 ├── gradle/
 │   └── libs.versions.toml                       # バージョンカタログ (依存関係一括管理)
+├── ROADMAP.md                                   # 開発ロードマップ ＆ 今後の実装計画
 └── settings.gradle.kts                          # プロジェクト設定
 ```
 
