@@ -22,13 +22,13 @@ class ProfileStore(private val context: Context) {
         ConnectionProfile(
             id = "funnel",
             name = "外出先 / 通常 (Funnel HTTPS)",
-            baseUrl = "https://desktop-7prs37c.tail68aa81.ts.net",
+            baseUrl = "https://your-tailscale-funnel.ts.net",
             token = ""
         ),
         ConnectionProfile(
             id = "lan",
             name = "自宅Wi-Fi直結 (LAN HTTP)",
-            baseUrl = "http://192.168.1.100:8767",
+            baseUrl = "http://192.168.x.x:8767",
             token = ""
         ),
         ConnectionProfile(
