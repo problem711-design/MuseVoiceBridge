@@ -622,9 +622,10 @@ private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, v
 private fun ChatLogView(logs: List<LogMessage>) {
     val listState = rememberLazyListState()
 
-    LaunchedEffect(logs.size) {
+    LaunchedEffect(logs.lastOrNull()?.id) {
         if (logs.isNotEmpty()) {
-            listState.animateScrollToItem(logs.size - 1)
+            // 最新項目の末尾まで追従（件数上限でsizeが変わらない場合も発火）
+            listState.scrollToItem(logs.size - 1, Int.MAX_VALUE)
         }
     }
 
