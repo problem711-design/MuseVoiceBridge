@@ -508,7 +508,9 @@ class MuseBridgeService : LifecycleService() {
                     expiresAtEpochSec = expiresAt,
                     expression = if (obj.isNull("expression")) null else obj.optString("expression"),
                     motion = if (obj.isNull("motion")) null else obj.optString("motion"),
-                    pose = if (obj.isNull("pose")) null else obj.optString("pose")
+                    pose = if (obj.isNull("pose")) null else obj.optString("pose"),
+                    playbackSpeed = obj.optDouble("playback_speed", 1.0)
+                        .takeIf { it.isFinite() && it in 0.5..2.0 }?.toFloat() ?: 1f
                 )
                 BridgeEventBus.updateState { it.copy(lastSubtitle = payload.text) }
                 BridgeEventBus.addLog("muse", payload.text)
@@ -562,7 +564,7 @@ class MuseBridgeService : LifecycleService() {
                             }
                         }
                         if (!tempFile.exists() || tempFile.length() == 0L || isShuttingDown) continue
-                        playFileAndWait(tempFile)
+                        playFileAndWait(tempFile, item.playbackSpeed)
                     } catch (_: CancellationException) {
                         return@launch
                     } catch (_: Exception) {
@@ -575,7 +577,7 @@ class MuseBridgeService : LifecycleService() {
         }
     }
 
-    private suspend fun playFileAndWait(file: File) {
+    private suspend fun playFileAndWait(file: File, playbackSpeed: Float = 1f) {
         suspendCancellableCoroutine { cont ->
             lifecycleScope.launch(Dispatchers.Main) {
                 if (isShuttingDown) {
@@ -603,6 +605,7 @@ class MuseBridgeService : LifecycleService() {
                     }
                 }
                 player.addListener(listener)
+                player.setPlaybackSpeed(playbackSpeed)
                 player.setMediaItem(MediaItem.fromUri(file.toURI().toString()))
                 player.prepare()
                 player.play()

@@ -22,7 +22,8 @@ data class SpeakPayload(
     val expiresAtEpochSec: Double,
     val expression: String? = null,
     val motion: String? = null,
-    val pose: String? = null
+    val pose: String? = null,
+    val playbackSpeed: Float = 1f
 )
 
 data class ChannelInfo(
