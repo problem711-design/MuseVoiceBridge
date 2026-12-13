@@ -1,0 +1,87 @@
+package com.muse.voicebridge.model
+
+enum class ConnectionStatus {
+    DISCONNECTED,
+    CONNECTING,
+    CONNECTED,
+    RECONNECTING
+}
+
+data class ConnectionProfile(
+    val id: String,
+    val name: String,
+    val baseUrl: String,
+    val token: String
+)
+
+data class SpeakPayload(
+    val seq: Long,
+    val wavUrl: String?,
+    val text: String,
+    val target: String,
+    val expiresAtEpochSec: Double,
+    val expression: String? = null,
+    val motion: String? = null,
+    val pose: String? = null
+)
+
+data class ChannelInfo(
+    val id: String,
+    val label: String,
+    val ttsMode: String? = null
+)
+
+data class VoicePreset(
+    val id: String,
+    val label: String
+)
+
+data class LogMessage(
+    val id: Long,
+    val role: String, // "user", "muse", "system", "status", "error"
+    val text: String,
+    val timestampText: String
+)
+
+sealed class BridgeEvent {
+    data class Status(val state: String) : BridgeEvent()
+    data class Subtitle(val role: String, val text: String) : BridgeEvent()
+    data class Speak(val payload: SpeakPayload) : BridgeEvent()
+    data class RouteChanged(
+        val target: String,
+        val override: String,
+        val phoneOnline: Boolean,
+        val pcOnline: Boolean
+    ) : BridgeEvent()
+    data class VoiceChanged(
+        val current: String,
+        val presets: List<VoicePreset> = emptyList()
+    ) : BridgeEvent()
+    data class ChannelsUpdated(
+        val defaultChannel: String,
+        val channels: List<ChannelInfo>
+    ) : BridgeEvent()
+    data class Error(val message: String) : BridgeEvent()
+}
+
+data class ServiceUiState(
+    val status: ConnectionStatus = ConnectionStatus.DISCONNECTED,
+    val statusDetail: String = "未接続",
+    val activeProfileId: String = "funnel",
+    val isPlaying: Boolean = false,
+    val localMuted: Boolean = false,
+    val routeTarget: String = "-",
+    val currentVoice: String = "muse",
+    val availableVoicePresets: List<VoicePreset> = listOf(
+        VoicePreset("muse", "女性ボイス (Muse)"),
+        VoicePreset("muse-male", "男性ボイス (Muse)")
+    ),
+    val selectedChannel: String = "voice",
+    val availableChannels: List<ChannelInfo> = listOf(
+        ChannelInfo("voice", "音声会話（専用）")
+    ),
+    val thinking: Boolean = false,
+    val lastSubtitle: String = "",
+    val lastEventTimeText: String = "-",
+    val logs: List<LogMessage> = emptyList()
+)

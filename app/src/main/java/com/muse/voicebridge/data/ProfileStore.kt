@@ -1,0 +1,96 @@
+package com.muse.voicebridge.data
+
+import android.content.Context
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.muse.voicebridge.model.ConnectionProfile
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import org.json.JSONArray
+import org.json.JSONObject
+
+private val Context.dataStore by preferencesDataStore(name = "muse_bridge_prefs")
+
+class ProfileStore(private val context: Context) {
+
+    private val KEY_PROFILES = stringPreferencesKey("profiles_json")
+    private val KEY_ACTIVE_ID = stringPreferencesKey("active_profile_id")
+
+    private fun defaultProfiles(): List<ConnectionProfile> = listOf(
+        ConnectionProfile(
+            id = "funnel",
+            name = "外出先 / 通常 (Funnel HTTPS)",
+            baseUrl = "https://desktop-7prs37c.tail68aa81.ts.net",
+            token = ""
+        ),
+        ConnectionProfile(
+            id = "lan",
+            name = "自宅Wi-Fi直結 (LAN HTTP)",
+            baseUrl = "http://192.168.1.100:8767",
+            token = ""
+        ),
+        ConnectionProfile(
+            id = "custom",
+            name = "カスタムURL",
+            baseUrl = "https://",
+            token = ""
+        )
+    )
+
+    val profilesFlow: Flow<List<ConnectionProfile>> = context.dataStore.data.map { prefs ->
+        val raw = prefs[KEY_PROFILES]
+        if (raw.isNullOrBlank()) {
+            defaultProfiles()
+        } else {
+            runCatching {
+                val arr = JSONArray(raw)
+                (0 until arr.length()).map { i ->
+                    val o = arr.getJSONObject(i)
+                    ConnectionProfile(
+                        id = o.getString("id"),
+                        name = o.getString("name"),
+                        baseUrl = o.getString("baseUrl"),
+                        token = o.optString("token", "")
+                    )
+                }
+            }.getOrElse { defaultProfiles() }
+        }
+    }
+
+    val activeIdFlow: Flow<String> = context.dataStore.data.map { prefs ->
+        prefs[KEY_ACTIVE_ID] ?: "funnel"
+    }
+
+    suspend fun getActiveProfile(): ConnectionProfile {
+        val list = profilesFlow.first()
+        val activeId = activeIdFlow.first()
+        return list.firstOrNull { it.id == activeId } ?: list.first()
+    }
+
+    suspend fun setActiveProfileId(id: String) {
+        context.dataStore.edit { it[KEY_ACTIVE_ID] = id }
+    }
+
+    suspend fun saveProfile(updated: ConnectionProfile) {
+        val current = profilesFlow.first().toMutableList()
+        val idx = current.indexOfFirst { it.id == updated.id }
+        val normalized = updated.copy(baseUrl = updated.baseUrl.trim().trimEnd('/'))
+        if (idx >= 0) current[idx] = normalized else current.add(normalized)
+
+        val arr = JSONArray()
+        for (p in current) {
+            arr.put(JSONObject().apply {
+                put("id", p.id)
+                put("name", p.name)
+                put("baseUrl", p.baseUrl)
+                put("token", p.token.trim())
+            })
+        }
+        context.dataStore.edit {
+            it[KEY_PROFILES] = arr.toString()
+            it[KEY_ACTIVE_ID] = normalized.id
+        }
+    }
+}
