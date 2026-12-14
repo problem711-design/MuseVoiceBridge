@@ -335,7 +335,9 @@ private fun MainScreen(
 
     fun downloadSelectedAvatar() {
         val selected = availableAvatars.firstOrNull { it.id == selectedAvatarId } ?: return
-        if (selected.id in downloadedAvatars || avatarBusy) return
+        // 取得済みでも再ダウンロード（素材更新）できる。ローカル再生が
+        // 古い素材のままにならないための導線。
+        if (avatarBusy) return
         avatarBusy = true
         scope.launch {
             val profile = store.getActiveProfile()
@@ -409,7 +411,14 @@ private fun MainScreen(
             if (showAvatar) {
                 val profile = activeProfile
                 if (profile != null && profile.baseUrl.isNotBlank()) {
-                    androidx.compose.runtime.key(profile.baseUrl, profile.token, selectedAvatarId) {
+                    // 取得済み状態も key に含める: ダウンロード完了直後に
+                    // WebView を作り直し、ローカル素材再生へ切り替える
+                    androidx.compose.runtime.key(
+                        profile.baseUrl,
+                        profile.token,
+                        selectedAvatarId,
+                        selectedAvatarId in downloadedAvatars
+                    ) {
                         AndroidView(
                             modifier = Modifier
                                 .align(Alignment.CenterStart)
@@ -420,6 +429,13 @@ private fun MainScreen(
                                     settings.javaScriptEnabled = true
                                     settings.domStorageEnabled = true
                                     settings.mediaPlaybackRequiresUserGesture = false
+                                    // アバター素材はダウンロード済みローカルから
+                                    // 返す（未取得分はブリッジ配信へフォールバック）
+                                    webViewClient = AvatarLocalWebViewClient(
+                                        localFiles = avatarStore.localFiles,
+                                        bridgeBaseUrl = profile.baseUrl,
+                                        selectedAvatarId = { selectedAvatarId }
+                                    )
                                     // Let the hangar background show through;
                                     // embed=phone CSS is transparent too.
                                     setBackgroundColor(android.graphics.Color.TRANSPARENT)
@@ -1576,9 +1592,16 @@ private fun SettingsDialog(
                             }
                         }
                         val selected = availableAvatars.firstOrNull { it.id == selectedAvatarId }
-                        if (selected != null && selected.id !in downloadedAvatars) {
+                        if (selected != null) {
+                            // 取得済みはローカル素材の更新として再ダウンロード可能
                             OutlinedButton(enabled = !avatarBusy, onClick = onDownloadAvatar) {
-                                Text(if (avatarBusy) "取得中…" else "ダウンロード")
+                                Text(
+                                    when {
+                                        avatarBusy -> "取得中…"
+                                        selected.id in downloadedAvatars -> "素材を更新"
+                                        else -> "ダウンロード"
+                                    }
+                                )
                             }
                         }
                     }

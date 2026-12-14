@@ -21,20 +21,16 @@ class AvatarStore(context: Context) {
     private val root = File(context.filesDir, "avatars")
     private val prefs = context.getSharedPreferences("avatar_store", Context.MODE_PRIVATE)
 
+    /** ローカル再生用: ダウンロード済み素材の解決・一覧合成。 */
+    val localFiles = LocalAvatarFiles(root)
+
     var selectedAvatarId: String?
         get() = prefs.getString("selected_avatar", null)
         set(value) {
             prefs.edit().putString("selected_avatar", value).apply()
         }
 
-    fun downloadedIds(): Set<String> {
-        val dirs = root.listFiles { f -> f.isDirectory } ?: return emptySet()
-        // .tmp-* / .bak-* 等の作業ディレクトリを誤認しないよう ID 形式で絞る
-        return dirs
-            .filter { AVATAR_ID_REGEX.matches(it.name) && File(it, "avatar.json").isFile }
-            .map { it.name }
-            .toSet()
-    }
+    fun downloadedIds(): Set<String> = localFiles.downloadedIds()
 
     /** ローカル宣言からモーション解決（無ければフォールバック、無ければ null）。 */
     fun resolveMotion(avatarId: String, motionId: String): String? {
