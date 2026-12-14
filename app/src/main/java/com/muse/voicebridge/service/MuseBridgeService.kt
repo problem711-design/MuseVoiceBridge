@@ -513,7 +513,7 @@ class MuseBridgeService : LifecycleService() {
                         .takeIf { it.isFinite() && it in 0.5..2.0 }?.toFloat() ?: 1f
                 )
                 BridgeEventBus.updateState { it.copy(lastSubtitle = payload.text) }
-                BridgeEventBus.addLog("muse", payload.text)
+                // ログ表示はsubtitleイベント側で行う。speakでも追加すると二重表示になる。
                 BridgeEventBus.emitEvent(BridgeEvent.Speak(payload))
 
                 if (payload.target == "phone" && !BridgeEventBus.uiState.value.localMuted && !isShuttingDown) {

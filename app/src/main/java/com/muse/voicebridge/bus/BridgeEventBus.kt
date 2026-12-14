@@ -31,8 +31,18 @@ object BridgeEventBus {
         _events.tryEmit(event)
     }
 
+    private data class RecentLog(val role: String, val text: String, val atMs: Long)
+    private val recentLogs = ArrayDeque<RecentLog>()
+
+    @Synchronized
     fun addLog(role: String, text: String) {
         if (text.isBlank()) return
+        // 同じ発言がローカル追加とブリッジのsubtitle等で二重に届くため、
+        // 直近数件の同一role・同一本文は短時間内なら重複として捨てる。
+        val nowMs = System.currentTimeMillis()
+        if (recentLogs.any { it.role == role && it.text == text && nowMs - it.atMs < 5_000L }) return
+        recentLogs.addLast(RecentLog(role, text, nowMs))
+        while (recentLogs.size > 8) recentLogs.removeFirst()
         val timeStr = LocalTime.now().format(timeFmt)
         _uiState.update { state ->
             val item = LogMessage(
