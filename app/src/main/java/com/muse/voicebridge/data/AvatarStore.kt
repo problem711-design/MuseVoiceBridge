@@ -1,0 +1,164 @@
+package com.muse.voicebridge.data
+
+import android.content.Context
+import com.muse.voicebridge.api.BridgeApiClient
+import com.muse.voicebridge.model.AvatarInfo
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONObject
+import java.io.File
+import java.util.UUID
+
+/**
+ * ブリッジ経由で取得したアバターパッケージのローカル保管。
+ * GitHub から直接は引かない（将来リポジトリが非公開化しても
+ * スマホ側の対応が不要になるよう、取得元は常に PC ブリッジ）。
+ * モーション宣言（使えるモーション＋フォールバック）も一緒に保持し、
+ * 宣言に無いモーションは引かない／代替する判定に使う。
+ */
+class AvatarStore(context: Context) {
+    private val root = File(context.filesDir, "avatars")
+    private val prefs = context.getSharedPreferences("avatar_store", Context.MODE_PRIVATE)
+
+    var selectedAvatarId: String?
+        get() = prefs.getString("selected_avatar", null)
+        set(value) {
+            prefs.edit().putString("selected_avatar", value).apply()
+        }
+
+    fun downloadedIds(): Set<String> {
+        val dirs = root.listFiles { f -> f.isDirectory } ?: return emptySet()
+        // .tmp-* / .bak-* 等の作業ディレクトリを誤認しないよう ID 形式で絞る
+        return dirs
+            .filter { AVATAR_ID_REGEX.matches(it.name) && File(it, "avatar.json").isFile }
+            .map { it.name }
+            .toSet()
+    }
+
+    /** ローカル宣言からモーション解決（無ければフォールバック、無ければ null）。 */
+    fun resolveMotion(avatarId: String, motionId: String): String? {
+        if (!AVATAR_ID_REGEX.matches(avatarId)) return null
+        val declFile = File(root, "$avatarId/avatar.json")
+        if (!declFile.isFile) return null
+        val decl = runCatching { JSONObject(declFile.readText()) }.getOrNull() ?: return null
+        val motions = decl.optJSONObject("motions") ?: JSONObject()
+        val fallbacks = decl.optJSONObject("fallbacks") ?: JSONObject()
+        val seen = mutableSetOf<String>()
+        var current: String? = motionId
+        while (current != null && seen.add(current)) {
+            // ブリッジ側 _load_declaration と同じ基準: frames が空・不正な
+            // モーションは「宣言に無い」扱いにしてフォールバックへ回す
+            if (isPlayableMotion(motions, current)) return current
+            current = fallbacks.optString(current, "").takeIf { it.isNotBlank() }
+        }
+        return null
+    }
+
+    private fun isPlayableMotion(motions: JSONObject, motionId: String): Boolean {
+        val motion = motions.optJSONObject(motionId) ?: return false
+        val frames = motion.optJSONArray("frames") ?: return false
+        if (frames.length() == 0) return false
+        for (i in 0 until frames.length()) {
+            val frame = frames.optJSONObject(i) ?: return false
+            if (frame.optString("file", "").isBlank()) return false
+        }
+        return true
+    }
+
+    /**
+     * パッケージをダウンロードして追加する。全ファイルの SHA-256 を
+     * マニフェストと照合し、1つでも合わなければ追加しない。
+     * 置換は既存データを退避してから行い、失敗時は元に戻す。
+     */
+    suspend fun downloadAvatar(baseUrl: String, token: String, avatar: AvatarInfo): Result<Int> =
+        // 同一IDの並列ダウンロードで tmp / 置換が衝突しないよう直列化する
+        downloadMutex.withLock {
+            downloadAvatarLocked(baseUrl, token, avatar)
+        }
+
+    private suspend fun downloadAvatarLocked(
+        baseUrl: String, token: String, avatar: AvatarInfo
+    ): Result<Int> {
+        if (!AVATAR_ID_REGEX.matches(avatar.id)) {
+            return Result.failure(IllegalStateException("不正なアバターID: ${avatar.id}"))
+        }
+        val pkg = BridgeApiClient.fetchAvatarPackage(baseUrl, token, avatar.id)
+            .getOrElse { return Result.failure(it) }
+        if (pkg.id != avatar.id) {
+            return Result.failure(
+                IllegalStateException("アバターID不一致: 要求 ${avatar.id} / 応答 ${pkg.id}")
+            )
+        }
+        if (pkg.files.map { it.path }.toSet().size != pkg.files.size) {
+            return Result.failure(IllegalStateException("マニフェストに重複パスがあります"))
+        }
+        if (pkg.files.none { it.path == "avatar.json" }) {
+            return Result.failure(IllegalStateException("avatar.json がパッケージに含まれていません"))
+        }
+        root.mkdirs()
+        val tmpDir = File(root, ".tmp-${avatar.id}-${UUID.randomUUID()}")
+        val destDir = File(root, avatar.id)
+        try {
+            tmpDir.mkdirs()
+            var count = 0
+            for (file in pkg.files) {
+                // "." / ".." セグメントは URL 組み立て時に別パスへ化けるため弾く
+                if (file.path.split('/').any { it.isEmpty() || it == "." || it == ".." }) {
+                    return Result.failure(IllegalStateException("不正なファイルパス: ${file.path}"))
+                }
+                // パストラバーサル防止: 相対パスが tmpDir の外に出ないこと
+                val out = File(tmpDir, file.path).canonicalFile
+                if (!out.path.startsWith(tmpDir.canonicalFile.path + File.separator)) {
+                    return Result.failure(IllegalStateException("不正なファイルパス: ${file.path}"))
+                }
+                if (file.size < 0 || file.sha256.isBlank()) {
+                    return Result.failure(IllegalStateException("マニフェスト不正: ${file.path}"))
+                }
+                out.parentFile?.mkdirs()
+                val (size, sha256) = BridgeApiClient.downloadAvatarFileTo(
+                    baseUrl, token, avatar.id, file.path, out
+                ).getOrElse { return Result.failure(it) }
+                if (size != file.size) {
+                    return Result.failure(IllegalStateException("サイズ不一致: ${file.path}"))
+                }
+                if (!sha256.equals(file.sha256, ignoreCase = true)) {
+                    return Result.failure(IllegalStateException("ハッシュ不一致: ${file.path}"))
+                }
+                count++
+            }
+            // 宣言ファイル自体の ID も要求と一致すること
+            val declId = runCatching {
+                JSONObject(File(tmpDir, "avatar.json").readText()).optString("id", "")
+            }.getOrNull()
+            if (declId != avatar.id) {
+                return Result.failure(
+                    IllegalStateException("avatar.json のID不一致: ${declId ?: "読込不可"}")
+                )
+            }
+            // 既存を退避してから置換し、失敗したら退避を戻す（既存消失防止）
+            val backupDir = File(root, ".bak-${avatar.id}-${UUID.randomUUID()}")
+            val hadExisting = destDir.exists()
+            if (hadExisting && !destDir.renameTo(backupDir)) {
+                return Result.failure(IllegalStateException("既存アバターの退避に失敗しました"))
+            }
+            if (!tmpDir.renameTo(destDir)) {
+                if (hadExisting) backupDir.renameTo(destDir)
+                return Result.failure(IllegalStateException("アバターの保存に失敗しました"))
+            }
+            if (hadExisting) backupDir.deleteRecursively()
+            if (selectedAvatarId == null) selectedAvatarId = avatar.id
+            return Result.success(count)
+        } catch (e: CancellationException) {
+            throw e
+        } finally {
+            // 成功時は rename 済みで存在しない。失敗・キャンセル時の残骸を掃除する
+            if (tmpDir.exists()) tmpDir.deleteRecursively()
+        }
+    }
+
+    companion object {
+        private val AVATAR_ID_REGEX = Regex("^[a-z0-9][a-z0-9-]{0,31}$")
+        private val downloadMutex = Mutex()
+    }
+}

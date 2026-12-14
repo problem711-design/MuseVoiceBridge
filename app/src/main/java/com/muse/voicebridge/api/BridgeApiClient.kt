@@ -1,7 +1,11 @@
 package com.muse.voicebridge.api
 
+import com.muse.voicebridge.model.AvatarInfo
+import com.muse.voicebridge.model.AvatarPackage
+import com.muse.voicebridge.model.AvatarPackageFile
 import com.muse.voicebridge.model.ChannelInfo
 import com.muse.voicebridge.model.VoicePreset
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -11,6 +15,8 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 object BridgeApiClient {
@@ -33,6 +39,16 @@ object BridgeApiClient {
 
     internal fun newClientBuilder(): OkHttpClient.Builder = baseClient.newBuilder()
 
+    /** suspend 内で CancellationException だけは必ず再送出する runCatching。 */
+    private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> =
+        try {
+            Result.success(block())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Result.failure(e)
+        }
+
     fun isValidBaseUrl(rawUrl: String): Boolean {
         val normalized = rawUrl.trim().trimEnd('/')
         val httpUrl = normalized.toHttpUrlOrNull() ?: return false
@@ -46,9 +62,18 @@ object BridgeApiClient {
         return full
     }
 
+    /** 動的セグメント（ID・相対パス等）をエンコードして組み立てる。 */
+    private fun buildEndpointUrl(baseUrl: String, segments: List<String>): String {
+        val base = baseUrl.trim().trimEnd('/').toHttpUrlOrNull()
+        requireNotNull(base) { "接続先URLの形式が正しくありません" }
+        val builder = base.newBuilder()
+        segments.forEach { builder.addPathSegment(it) }
+        return builder.build().toString()
+    }
+
     suspend fun sendTalk(baseUrl: String, token: String, text: String, channel: String): Result<Boolean> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            runCatchingCancellable {
                 val url = buildEndpointUrl(baseUrl, "/api/talk")
                 val json = JSONObject().apply {
                     put("text", text)
@@ -73,7 +98,7 @@ object BridgeApiClient {
 
     suspend fun fetchChannels(baseUrl: String, token: String): Result<Pair<String, List<ChannelInfo>>> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            runCatchingCancellable {
                 val url = buildEndpointUrl(baseUrl, "/api/channels")
                 val req = Request.Builder()
                     .url(url)
@@ -102,7 +127,7 @@ object BridgeApiClient {
 
     suspend fun fetchVoice(baseUrl: String, token: String): Result<Pair<String, List<VoicePreset>>> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            runCatchingCancellable {
                 val url = buildEndpointUrl(baseUrl, "/api/voice")
                 val req = Request.Builder()
                     .url(url)
@@ -130,7 +155,7 @@ object BridgeApiClient {
 
     suspend fun setVoice(baseUrl: String, token: String, presetId: String): Result<Boolean> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            runCatchingCancellable {
                 val url = buildEndpointUrl(baseUrl, "/api/voice")
                 val json = JSONObject().apply {
                     put("preset", presetId)
@@ -150,8 +175,8 @@ object BridgeApiClient {
         baseUrl: String, token: String, approvalId: String,
         decision: String, code: String?, via: String
     ): Result<Int> = withContext(Dispatchers.IO) {
-        runCatching {
-            val url = buildEndpointUrl(baseUrl, "/api/approval/$approvalId/respond")
+        runCatchingCancellable {
+            val url = buildEndpointUrl(baseUrl, listOf("api", "approval", approvalId, "respond"))
             val json = JSONObject().apply {
                 put("decision", decision)
                 if (code != null) put("code", code)
@@ -168,7 +193,7 @@ object BridgeApiClient {
 
     suspend fun sendStop(baseUrl: String, token: String): Result<Boolean> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            runCatchingCancellable {
                 val url = buildEndpointUrl(baseUrl, "/api/stop")
                 val req = Request.Builder()
                     .url(url)
@@ -178,6 +203,147 @@ object BridgeApiClient {
                 quickClient.newCall(req).execute().use { resp ->
                     resp.isSuccessful
                 }
+            }
+        }
+
+    private fun parseFallbacks(obj: JSONObject): Map<String, String> {
+        val fb = obj.optJSONObject("fallbacks") ?: return emptyMap()
+        return fb.keys().asSequence().associateWith { fb.optString(it, "") }
+            .filterValues { it.isNotBlank() }
+    }
+
+    private fun parseMotions(obj: JSONObject): List<String> {
+        val arr = obj.optJSONArray("motions") ?: return emptyList()
+        return (0 until arr.length()).mapNotNull { arr.optString(it, "").takeIf { v -> v.isNotBlank() } }
+    }
+
+    /** ブリッジが持つアバター一覧（モーション宣言付き）。 */
+    suspend fun fetchAvatars(baseUrl: String, token: String): Result<Pair<String?, List<AvatarInfo>>> =
+        withContext(Dispatchers.IO) {
+            runCatchingCancellable {
+                val url = buildEndpointUrl(baseUrl, "/api/avatars")
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer $token")
+                    .get()
+                    .build()
+                quickClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("GET /api/avatars failed (HTTP ${resp.code})")
+                    val obj = JSONObject(resp.body?.string() ?: "")
+                    val current = obj.optString("current", "").takeIf { it.isNotBlank() }
+                    val arr = obj.optJSONArray("avatars") ?: JSONArray()
+                    val list = (0 until arr.length()).mapNotNull { i ->
+                        val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                        val id = o.optString("id", "").takeIf { it.isNotBlank() }
+                            ?: return@mapNotNull null
+                        AvatarInfo(
+                            id = id,
+                            label = o.optString("label", id),
+                            motions = parseMotions(o),
+                            fallbacks = parseFallbacks(o)
+                        )
+                    }
+                    Pair(current, list)
+                }
+            }
+        }
+
+    /** ダウンロード用マニフェスト（宣言＋ファイル一覧＋ハッシュ）。 */
+    suspend fun fetchAvatarPackage(baseUrl: String, token: String, avatarId: String): Result<AvatarPackage> =
+        withContext(Dispatchers.IO) {
+            runCatchingCancellable {
+                val url = buildEndpointUrl(baseUrl, listOf("api", "avatars", avatarId))
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer $token")
+                    .get()
+                    .build()
+                quickClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("GET /api/avatars/$avatarId failed (HTTP ${resp.code})")
+                    val obj = JSONObject(resp.body?.string() ?: "")
+                    val responseId = obj.optString("id", "")
+                    if (responseId != avatarId) {
+                        error("アバターID不一致: 要求 $avatarId / 応答 $responseId")
+                    }
+                    val arr = obj.optJSONArray("files") ?: JSONArray()
+                    val files = (0 until arr.length()).map { i ->
+                        val o = arr.optJSONObject(i)
+                            ?: error("マニフェスト不正: files[$i] がオブジェクトではありません")
+                        val path = o.optString("path", "").takeIf { it.isNotBlank() }
+                            ?: error("マニフェスト不正: files[$i].path がありません")
+                        if (!o.has("size") || o.isNull("size")) {
+                            error("マニフェスト不正: $path の size がありません")
+                        }
+                        val sha256 = o.optString("sha256", "").takeIf { it.isNotBlank() }
+                            ?: error("マニフェスト不正: $path の sha256 がありません")
+                        AvatarPackageFile(
+                            path = path,
+                            size = o.optLong("size", -1L),
+                            sha256 = sha256
+                        )
+                    }
+                    AvatarPackage(
+                        id = responseId,
+                        label = obj.optString("label", avatarId),
+                        motions = parseMotions(obj),
+                        fallbacks = parseFallbacks(obj),
+                        files = files,
+                        totalSize = obj.optLong("total_size", 0L)
+                    )
+                }
+            }
+        }
+
+    /**
+     * アバターファイルをストリームで [outFile] へ書き出し、
+     * 実サイズと SHA-256 を返す（全量をメモリに載せない）。
+     */
+    suspend fun downloadAvatarFileTo(
+        baseUrl: String, token: String, avatarId: String, relPath: String, outFile: File
+    ): Result<Pair<Long, String>> = withContext(Dispatchers.IO) {
+        runCatchingCancellable {
+            val segments = listOf("api", "avatars", avatarId, "files") +
+                relPath.split('/').filter { it.isNotEmpty() }
+            val url = buildEndpointUrl(baseUrl, segments)
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $token")
+                .get()
+                .build()
+            quickClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("GET avatar file failed (HTTP ${resp.code})")
+                val body = resp.body ?: error("空のレスポンス")
+                val digest = MessageDigest.getInstance("SHA-256")
+                var total = 0L
+                body.byteStream().use { input ->
+                    outFile.outputStream().use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            digest.update(buffer, 0, read)
+                            output.write(buffer, 0, read)
+                            total += read
+                        }
+                    }
+                }
+                total to digest.digest().joinToString("") { "%02x".format(it) }
+            }
+        }
+    }
+
+    /** 現在のアバターをブリッジ側にも通知（PC/スマホで共通化）。 */
+    suspend fun setAvatar(baseUrl: String, token: String, avatarId: String): Result<Boolean> =
+        withContext(Dispatchers.IO) {
+            runCatchingCancellable {
+                val url = buildEndpointUrl(baseUrl, "/api/avatar")
+                val json = JSONObject().apply { put("avatar", avatarId) }
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer $token")
+                    .post(json.toString().toRequestBody(jsonMediaType))
+                    .build()
+                quickClient.newCall(req).execute().use { resp -> resp.isSuccessful }
             }
         }
 }

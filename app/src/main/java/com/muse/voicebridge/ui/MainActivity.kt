@@ -12,6 +12,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,9 +22,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -78,10 +83,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -97,7 +105,9 @@ import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
 import com.muse.voicebridge.api.BridgeApiClient
 import com.muse.voicebridge.bus.BridgeEventBus
+import com.muse.voicebridge.data.AvatarStore
 import com.muse.voicebridge.data.ProfileStore
+import com.muse.voicebridge.model.AvatarInfo
 import com.muse.voicebridge.model.ConnectionProfile
 import com.muse.voicebridge.model.ConnectionStatus
 import com.muse.voicebridge.model.LogMessage
@@ -204,6 +214,26 @@ private fun MainScreen(
     var showAvatar by rememberSaveable { mutableStateOf(false) }
     var approvalRecognized by remember { mutableStateOf("") }
     var activeProfile by remember { mutableStateOf<ConnectionProfile?>(null) }
+    val avatarStore = remember { AvatarStore(context) }
+    var availableAvatars by remember { mutableStateOf<List<AvatarInfo>>(emptyList()) }
+    var downloadedAvatars by remember { mutableStateOf(avatarStore.downloadedIds()) }
+    var selectedAvatarId by remember { mutableStateOf(avatarStore.selectedAvatarId) }
+    var avatarMenuExpanded by remember { mutableStateOf(false) }
+    var avatarBusy by remember { mutableStateOf(false) }
+    LaunchedEffect(activeProfile) {
+        val profile = activeProfile ?: return@LaunchedEffect
+        if (profile.baseUrl.isBlank()) return@LaunchedEffect
+        // 接続先が変わった場合に前の接続先の一覧を残さない
+        availableAvatars = emptyList()
+        BridgeApiClient.fetchAvatars(profile.baseUrl, profile.token).onSuccess { (current, list) ->
+            availableAvatars = list
+            if (selectedAvatarId == null) {
+                selectedAvatarId = current ?: list.firstOrNull()?.id
+            }
+        }.onFailure { err ->
+            BridgeEventBus.addLog("system", "アバター一覧の取得失敗: ${err.message}")
+        }
+    }
     LaunchedEffect(showSettingsDialog) { if (!showSettingsDialog) activeProfile = store.getActiveProfile() }
 
     val uiStateLatest by rememberUpdatedState(uiState)
@@ -355,40 +385,150 @@ private fun MainScreen(
             )
         }
 
-        if (showAvatar) {
-            val profile = activeProfile
-            if (profile != null && profile.baseUrl.isNotBlank()) {
-                androidx.compose.runtime.key(profile.baseUrl, profile.token) {
-                    AndroidView(
-                        modifier = Modifier.fillMaxWidth().height(340.dp),
-                        factory = { ctx ->
-                            WebView(ctx).apply {
-                                settings.javaScriptEnabled = true
-                                settings.domStorageEnabled = true
-                                settings.mediaPlaybackRequiresUserGesture = false
-                                loadUrl(
-                                    profile.baseUrl.trim().trimEnd('/') + "/avatar/?embed=phone",
-                                    mapOf("Authorization" to "Bearer ${profile.token}")
-                                )
-                            }
-                        },
-                        onRelease = { it.destroy() }
-                    )
+        if (availableAvatars.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("アバター選択", fontSize = 12.sp)
+                Box {
+                    val selected = availableAvatars.firstOrNull { it.id == selectedAvatarId }
+                    TextButton(onClick = { avatarMenuExpanded = true }, enabled = !avatarBusy) {
+                        Text(
+                            (selected?.label ?: "未選択") +
+                                if (selected != null && selected.id in downloadedAvatars) "（取得済み）" else ""
+                        )
+                    }
+                    DropdownMenu(expanded = avatarMenuExpanded, onDismissRequest = { avatarMenuExpanded = false }) {
+                        availableAvatars.forEach { avatar ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        avatar.label +
+                                            (if (avatar.id in downloadedAvatars) "（取得済み）" else "（未取得）") +
+                                            " / モーション${avatar.motions.size}種"
+                                    )
+                                },
+                                onClick = {
+                                    avatarMenuExpanded = false
+                                    val previousAvatarId = selectedAvatarId
+                                    selectedAvatarId = avatar.id
+                                    avatarStore.selectedAvatarId = avatar.id
+                                    scope.launch {
+                                        val profile = store.getActiveProfile()
+                                        val res = BridgeApiClient.setAvatar(
+                                            profile.baseUrl, profile.token, avatar.id
+                                        )
+                                        if (!res.getOrDefault(false)) {
+                                            // ブリッジ側と食い違ったままにしない
+                                            if (selectedAvatarId == avatar.id) {
+                                                selectedAvatarId = previousAvatarId
+                                                avatarStore.selectedAvatarId = previousAvatarId
+                                            }
+                                            BridgeEventBus.addLog(
+                                                "system", "アバター切替をブリッジへ通知できませんでした"
+                                            )
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    }
                 }
-            } else {
-                Text("接続先が未設定です", modifier = Modifier.padding(12.dp), fontSize = 12.sp)
+                val selected = availableAvatars.firstOrNull { it.id == selectedAvatarId }
+                if (selected != null && selected.id !in downloadedAvatars) {
+                    OutlinedButton(
+                        enabled = !avatarBusy,
+                        onClick = {
+                            avatarBusy = true
+                            scope.launch {
+                                val profile = store.getActiveProfile()
+                                val res = avatarStore.downloadAvatar(profile.baseUrl, profile.token, selected)
+                                avatarBusy = false
+                                res.onSuccess { count ->
+                                    downloadedAvatars = avatarStore.downloadedIds()
+                                    selectedAvatarId = avatarStore.selectedAvatarId ?: selectedAvatarId
+                                    BridgeEventBus.addLog("system", "アバター「${selected.label}」を追加しました（${count}ファイル）")
+                                }.onFailure { err ->
+                                    BridgeEventBus.addLog("system", "アバター取得失敗: ${err.message}")
+                                }
+                            }
+                        }
+                    ) { Text(if (avatarBusy) "取得中…" else "ダウンロード") }
+                }
             }
         }
 
-        // Conversation Log Area
+
+        // Stage: avatar + conversation log share one area (no hard boundary).
+        // Avatar occupies the left, the log overlays the right as a
+        // translucent panel so speech text never covers the avatar's torso.
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
-                .padding(horizontal = 12.dp)
         ) {
-            ChatLogView(logs = uiState.logs)
+            HangarBackground(modifier = Modifier.fillMaxSize())
+
+            if (showAvatar) {
+                val profile = activeProfile
+                if (profile != null && profile.baseUrl.isNotBlank()) {
+                    androidx.compose.runtime.key(profile.baseUrl, profile.token, selectedAvatarId) {
+                        AndroidView(
+                            modifier = Modifier
+                                .align(Alignment.CenterStart)
+                                .fillMaxWidth(0.72f)
+                                .fillMaxHeight(),
+                            factory = { ctx ->
+                                WebView(ctx).apply {
+                                    settings.javaScriptEnabled = true
+                                    settings.domStorageEnabled = true
+                                    settings.mediaPlaybackRequiresUserGesture = false
+                                    // Let the hangar background show through;
+                                    // embed=phone CSS is transparent too.
+                                    setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                                    loadUrl(
+                                        profile.baseUrl.trim().trimEnd('/') + "/avatar/?embed=phone" +
+                                            (selectedAvatarId?.let { "&avatar=$it" } ?: ""),
+                                        mapOf("Authorization" to "Bearer ${profile.token}")
+                                    )
+                                }
+                            },
+                            onRelease = { it.destroy() }
+                        )
+                    }
+                } else {
+                    Text(
+                        "接続先が未設定です",
+                        modifier = Modifier.align(Alignment.CenterStart)
+                            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Start))
+                            .padding(12.dp),
+                        fontSize = 12.sp
+                    )
+                }
+            }
+
+            // Conversation log: right-side translucent panel, smaller font.
+            // Scrollable by touch to look back through history; auto-follow
+            // pauses while the user is scrolled up (see ChatLogView).
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .fillMaxWidth(if (showAvatar) 0.54f else 1f)
+                    .fillMaxHeight()
+                    .windowInsetsPadding(
+                        WindowInsets.safeDrawing.only(
+                            if (showAvatar) WindowInsetsSides.End else WindowInsetsSides.Horizontal
+                        )
+                    )
+                    .padding(start = 4.dp, end = 8.dp, top = 8.dp, bottom = 8.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xB30D141C))
+                    .padding(horizontal = 8.dp)
+            ) {
+                ChatLogView(logs = uiState.logs, compact = showAvatar)
+            }
         }
 
         // Bottom Input Area
@@ -800,11 +940,31 @@ private fun PlaybackStatusBadge(
 private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
 @Composable
-private fun ChatLogView(logs: List<LogMessage>) {
+private fun ChatLogView(logs: List<LogMessage>, compact: Boolean = false) {
     val listState = rememberLazyListState()
-
-    LaunchedEffect(logs.lastOrNull()?.id) {
-        if (logs.isNotEmpty()) {
+    // Auto-follow only while the user is at the bottom. Scrolling up to
+    // read history turns it off until they return to the bottom, so new
+    // messages (or the keyboard shrinking the viewport) never yank the
+    // view away from what they are reading.
+    var autoFollow by remember { mutableStateOf(true) }
+    LaunchedEffect(listState) {
+        snapshotFlow {
+            Triple(
+                listState.isScrollInProgress,
+                listState.canScrollForward,
+                listState.layoutInfo.totalItemsCount
+            )
+        }.collect { (scrolling, canScrollForward, total) ->
+            if (scrolling) {
+                autoFollow = !canScrollForward
+            } else if (total == 0) {
+                autoFollow = true
+            }
+        }
+    }
+    val viewportHeight = listState.layoutInfo.viewportSize.height
+    LaunchedEffect(logs.lastOrNull()?.id, viewportHeight) {
+        if (logs.isNotEmpty() && autoFollow) {
             // 最新項目の末尾まで追従（件数上限でsizeが変わらない場合も発火）
             listState.scrollToItem(logs.size - 1, Int.MAX_VALUE)
         }
@@ -813,17 +973,24 @@ private fun ChatLogView(logs: List<LogMessage>) {
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-        contentPadding = PaddingValues(vertical = 12.dp)
+        verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp),
+        contentPadding = PaddingValues(vertical = 10.dp)
     ) {
         items(logs, key = { it.id }) { log ->
-            ChatLogItem(log = log)
+            ChatLogItem(log = log, compact = compact)
         }
     }
 }
 
 @Composable
-private fun ChatLogItem(log: LogMessage) {
+private fun ChatLogItem(log: LogMessage, compact: Boolean = false) {
+    val bodyStyle = if (compact) {
+        MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp, lineHeight = 17.sp)
+    } else {
+        MaterialTheme.typography.bodyMedium
+    }
+    val cardPadding = if (compact) 7.dp else 10.dp
+    val cardMaxWidth = if (compact) 240.dp else 280.dp
     when (log.role) {
         "user" -> {
             Row(
@@ -831,15 +998,18 @@ private fun ChatLogItem(log: LogMessage) {
                 horizontalArrangement = Arrangement.End
             ) {
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
-                    shape = RoundedCornerShape(16.dp, 16.dp, 4.dp, 16.dp),
-                    modifier = Modifier.widthIn(max = 280.dp)
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f)
+                    ),
+                    shape = RoundedCornerShape(14.dp, 14.dp, 4.dp, 14.dp),
+                    modifier = Modifier.widthIn(max = cardMaxWidth)
                 ) {
-                    Column(modifier = Modifier.padding(10.dp)) {
-                        Text(log.text, style = MaterialTheme.typography.bodyMedium)
+                    Column(modifier = Modifier.padding(cardPadding)) {
+                        Text(log.text, style = bodyStyle)
                         Text(
                             log.timestampText,
                             style = MaterialTheme.typography.labelSmall,
+                            fontSize = 9.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.align(Alignment.End)
                         )
@@ -854,17 +1024,20 @@ private fun ChatLogItem(log: LogMessage) {
                 horizontalArrangement = Arrangement.Start
             ) {
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
-                    shape = RoundedCornerShape(16.dp, 16.dp, 16.dp, 4.dp),
-                    modifier = Modifier.widthIn(max = 280.dp)
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.92f)
+                    ),
+                    shape = RoundedCornerShape(14.dp, 14.dp, 14.dp, 4.dp),
+                    modifier = Modifier.widthIn(max = cardMaxWidth)
                 ) {
-                    Column(modifier = Modifier.padding(10.dp)) {
-                        Text("Muse", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                    Column(modifier = Modifier.padding(cardPadding)) {
+                        Text("Muse", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium, fontSize = 11.sp)
                         Spacer(modifier = Modifier.height(2.dp))
-                        Text(log.text, style = MaterialTheme.typography.bodyMedium)
+                        Text(log.text, style = bodyStyle)
                         Text(
                             log.timestampText,
                             style = MaterialTheme.typography.labelSmall,
+                            fontSize = 9.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.align(Alignment.End)
                         )
@@ -880,7 +1053,7 @@ private fun ChatLogItem(log: LogMessage) {
                 contentAlignment = Alignment.Center
             ) {
                 Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.9f),
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Text(
@@ -892,6 +1065,64 @@ private fun ChatLogItem(log: LogMessage) {
                 }
             }
         }
+    }
+}
+
+/**
+ * Hangar-style stage background: dark metal panels with teal accent
+ * lighting, matching the Hangar Space mood. Kept dark enough that the
+ * avatar stays clearly readable in front of it.
+ */
+@Composable
+private fun HangarBackground(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        if (size.width <= 0f || size.height <= 0f) return@Canvas
+        // Base metal gradient
+        drawRect(
+            brush = Brush.verticalGradient(
+                colors = listOf(Color(0xFF1B2530), Color(0xFF11161D), Color(0xFF0B0F14))
+            )
+        )
+        // Soft teal glow behind the avatar (left side)
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(Color(0x2E2DD4BF), Color.Transparent),
+                center = Offset(size.width * 0.34f, size.height * 0.42f),
+                radius = size.width * 0.62f
+            ),
+            radius = size.width * 0.62f,
+            center = Offset(size.width * 0.34f, size.height * 0.42f)
+        )
+        val panelLine = Color(0x1A9FB3C8)
+        val tealLine = Color(0x402DD4BF)
+        // Wall panel seams
+        val seamCount = 5
+        for (i in 1 until seamCount) {
+            val x = size.width * i / seamCount
+            drawLine(panelLine, Offset(x, 0f), Offset(x, size.height * 0.82f), strokeWidth = 1.5f)
+        }
+        drawLine(panelLine, Offset(0f, size.height * 0.30f), Offset(size.width, size.height * 0.30f), strokeWidth = 1.5f)
+        // Teal guide light strip along the wall
+        drawLine(tealLine, Offset(0f, size.height * 0.30f + 3f), Offset(size.width, size.height * 0.30f + 3f), strokeWidth = 2f)
+        // Floor: horizon + perspective seams converging toward center-left
+        val horizon = size.height * 0.82f
+        drawLine(Color(0x332DD4BF), Offset(0f, horizon), Offset(size.width, horizon), strokeWidth = 2f)
+        val vanishX = size.width * 0.34f
+        for (i in 0..6) {
+            val bottomX = size.width * i / 6f
+            drawLine(panelLine, Offset(vanishX, horizon), Offset(bottomX, size.height), strokeWidth = 1.5f)
+        }
+        drawLine(panelLine, Offset(0f, size.height * 0.92f), Offset(size.width, size.height * 0.92f), strokeWidth = 1.5f)
+        // Floor pool of light under the avatar
+        drawOval(
+            brush = Brush.radialGradient(
+                colors = listOf(Color(0x262DD4BF), Color.Transparent),
+                center = Offset(size.width * 0.34f, size.height * 0.90f),
+                radius = size.width * 0.34f
+            ),
+            topLeft = Offset(size.width * 0.02f, size.height * 0.845f),
+            size = androidx.compose.ui.geometry.Size(size.width * 0.64f, size.height * 0.11f)
+        )
     }
 }
 
@@ -911,12 +1142,15 @@ private fun BottomInputBar(
     Surface(
         tonalElevation = 6.dp,
         shadowElevation = 8.dp,
+        // imePadding keeps the input field visible above the keyboard
+        // (edge-to-edge + adjustResize alone left it covered).
         modifier = Modifier.fillMaxWidth()
+            .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
     ) {
         Column(
             modifier = Modifier
                 .windowInsetsPadding(
-                    WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+                    WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)
                 )
                 .padding(8.dp)
         ) {
@@ -981,7 +1215,7 @@ private fun BottomInputBar(
                         Text(if (isListening) "音声聞き取り中…" else "メッセージを入力…")
                     },
                     modifier = Modifier.weight(1f),
-                    maxLines = 3,
+                    maxLines = 4,
                     shape = RoundedCornerShape(20.dp)
                 )
 

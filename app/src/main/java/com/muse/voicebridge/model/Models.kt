@@ -102,3 +102,36 @@ data class ServiceUiState(
     val logs: List<LogMessage> = emptyList(),
     val pendingApproval: ApprovalRequest? = null
 )
+
+data class AvatarInfo(
+    val id: String,
+    val label: String,
+    val motions: List<String> = emptyList(),
+    val fallbacks: Map<String, String> = emptyMap()
+) {
+    /** 宣言に無いモーションは引かず、フォールバックを辿る。無ければ null。 */
+    fun resolveMotion(motionId: String): String? {
+        val seen = mutableSetOf<String>()
+        var current: String? = motionId
+        while (current != null && seen.add(current)) {
+            if (current in motions) return current
+            current = fallbacks[current]
+        }
+        return null
+    }
+}
+
+data class AvatarPackageFile(
+    val path: String,
+    val size: Long,
+    val sha256: String
+)
+
+data class AvatarPackage(
+    val id: String,
+    val label: String,
+    val motions: List<String>,
+    val fallbacks: Map<String, String>,
+    val files: List<AvatarPackageFile>,
+    val totalSize: Long
+)
