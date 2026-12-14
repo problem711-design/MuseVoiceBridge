@@ -4,6 +4,9 @@ Windows PC 上で稼働する「Muse Live2D Bridge v3」（Port 8767）と連携
 
 詳細な開発ロードマップおよび将来フェーズの計画については [ROADMAP.md](ROADMAP.md) をご参照ください。
 
+
+PC↔スマホ↔Muse の共有約束事（API・SSE・タグ辞書・アバター宣言・認証境界）は [CONTRACT.md](CONTRACT.md)（正本は MuseLive2D 側、こちらは同一コピー＋機械可読版 `contract.json`）。契約に触れる変更は両リポジトリ同時に更新すること。
+
 ---
 
 ## 📱 主な機能仕様

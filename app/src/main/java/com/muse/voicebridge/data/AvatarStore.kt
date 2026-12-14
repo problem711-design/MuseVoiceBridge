@@ -53,6 +53,15 @@ class AvatarStore(context: Context) {
 
     private fun isPlayableMotion(motions: JSONObject, motionId: String): Boolean {
         val motion = motions.optJSONObject(motionId) ?: return false
+        // Cubism方式は frames の代わりに cubismIndex（0以上の整数）を持つ。
+        // ブリッジ側 _load_declaration と同じ基準（CONTRACT.md 参照）。
+        if (motion.has("cubismIndex") && !motion.isNull("cubismIndex")) {
+            val idx = motion.opt("cubismIndex")
+            // JSON の 2.0 は Double になる。橋側 isinstance(int) と揃えて弾く
+            if ((idx is Int || idx is Long) && idx.toLong() >= 0) {
+                return true
+            }
+        }
         val frames = motion.optJSONArray("frames") ?: return false
         if (frames.length() == 0) return false
         for (i in 0 until frames.length()) {
