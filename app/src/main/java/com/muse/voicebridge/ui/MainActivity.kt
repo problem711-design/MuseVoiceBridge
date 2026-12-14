@@ -16,7 +16,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -122,6 +122,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.muse.voicebridge.api.BridgeApiClient
 import com.muse.voicebridge.bus.BridgeEventBus
+import com.muse.voicebridge.speech.AudioRoute
 import com.muse.voicebridge.data.AvatarStore
 import com.muse.voicebridge.data.ProfileStore
 import com.muse.voicebridge.model.AvatarInfo
@@ -243,9 +244,15 @@ private fun MainScreen(
     var avatarWebView by remember { mutableStateOf<WebView?>(null) }
     var avatarBusy by remember { mutableStateOf(false) }
     var lastAvatarProfileId by remember { mutableStateOf<String?>(null) }
+    // 保存済みIDがある場合は即時解決済みとし、無い初回は fetchAvatars の
+    // 成否が分かるまで WebView の生成を遅らせて二重ロードを防ぐ。
+    var avatarSelectionResolved by remember { mutableStateOf(avatarStore.selectedAvatarId != null) }
     LaunchedEffect(activeProfile, uiState.status) {
         val profile = activeProfile ?: return@LaunchedEffect
-        if (profile.token.isBlank() || !BridgeApiClient.isValidBaseUrl(profile.baseUrl)) return@LaunchedEffect
+        if (profile.token.isBlank() || !BridgeApiClient.isValidBaseUrl(profile.baseUrl)) {
+            avatarSelectionResolved = true
+            return@LaunchedEffect
+        }
         // 接続先が変わった場合に前の接続先の一覧を残さない（切断だけでは消さない）
         if (lastAvatarProfileId != profile.id) {
             val isFirstProfile = lastAvatarProfileId == null
@@ -253,6 +260,7 @@ private fun MainScreen(
             if (!isFirstProfile) {
                 availableAvatars = emptyList()
                 selectedAvatarId = null
+                avatarSelectionResolved = false
             }
         }
         if (uiState.status != ConnectionStatus.CONNECTED) return@LaunchedEffect
@@ -266,7 +274,9 @@ private fun MainScreen(
             if (selectedAvatarId == null) {
                 selectedAvatarId = current ?: list.firstOrNull()?.id
             }
+            avatarSelectionResolved = true
         }.onFailure { err ->
+            avatarSelectionResolved = true
             BridgeEventBus.addLog("system", "アバター一覧の取得失敗: ${err.message}")
         }
     }
@@ -331,6 +341,7 @@ private fun MainScreen(
                     st.pendingApproval != null || BridgeEventBus.speechGate.value
             },
             speechGate = BridgeEventBus.speechGate,
+            echoGuardMs = { AudioRoute.echoGuardMs(context) },
             onError = { err -> BridgeEventBus.addLog("system", "ハンズフリー停止: $err") },
             recentSpokenTexts = { BridgeEventBus.recentSpokenTexts() },
             lastPlaybackEndedAtMs = { BridgeEventBus.lastPlaybackEndedAtMs() },
@@ -450,15 +461,16 @@ private fun MainScreen(
 
             if (showAvatar) {
                 val profile = activeProfile
-                if (profile != null && profile.token.isNotBlank() && BridgeApiClient.isValidBaseUrl(profile.baseUrl)) {
-                    // 取得済み状態も key に含める: ダウンロード完了直後に
-                    // WebView を作り直し、ローカル素材再生へ切り替える
+                if (profile != null && profile.token.isNotBlank() && BridgeApiClient.isValidBaseUrl(profile.baseUrl) && avatarSelectionResolved) {
                     androidx.compose.runtime.key(
                         profile.baseUrl,
-                        profile.token,
-                        selectedAvatarId,
-                        selectedAvatarId in downloadedAvatars
+                        profile.token
                     ) {
+                        val lastLoadedAvatarState = androidx.compose.runtime.remember {
+                            androidx.compose.runtime.mutableStateOf(
+                                selectedAvatarId to (selectedAvatarId in downloadedAvatars)
+                            )
+                        }
                         AndroidView(
                             modifier = Modifier
                                 .align(Alignment.CenterStart)
@@ -487,6 +499,18 @@ private fun MainScreen(
                                     )
                                 }
                             },
+                            update = { webView ->
+                                val currentAvatarState =
+                                    selectedAvatarId to (selectedAvatarId in downloadedAvatars)
+                                if (lastLoadedAvatarState.value != currentAvatarState) {
+                                    lastLoadedAvatarState.value = currentAvatarState
+                                    webView.loadUrl(
+                                        profile.baseUrl.trim().trimEnd('/') + "/avatar/?embed=phone" +
+                                            (selectedAvatarId?.let { "&avatar=${Uri.encode(it)}" } ?: ""),
+                                        mapOf("Authorization" to "Bearer ${profile.token}")
+                                    )
+                                }
+                            },
                             onRelease = {
                                 if (avatarWebView === it) avatarWebView = null
                                 it.destroy()
@@ -494,13 +518,15 @@ private fun MainScreen(
                         )
                     }
                 } else {
-                    Text(
-                        "接続先が未設定です",
-                        modifier = Modifier.align(Alignment.CenterStart)
-                            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Start))
-                            .padding(12.dp),
-                        fontSize = 12.sp
-                    )
+                    if (avatarSelectionResolved) {
+                        Text(
+                            "接続先が未設定です",
+                            modifier = Modifier.align(Alignment.CenterStart)
+                                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Start))
+                                .padding(12.dp),
+                            fontSize = 12.sp
+                        )
+                    }
                 }
             }
 
@@ -1109,8 +1135,7 @@ private fun ChatLogItem(log: LogMessage, compact: Boolean = false, bubbleAlpha: 
  */
 @Composable
 private fun HangarBackground(modifier: Modifier = Modifier) {
-    Canvas(modifier = modifier) {
-        if (size.width <= 0f || size.height <= 0f) return@Canvas
+    Spacer(modifier = modifier.drawWithCache {
         val w = size.width
         val h = size.height
         val horizon = h * 0.82f
@@ -1120,21 +1145,138 @@ private fun HangarBackground(modifier: Modifier = Modifier) {
         val steel = Color(0xFF3A4654)
         val steelDark = Color(0xFF232C37)
         val silhouette = Color(0xFF161D26)
+        val baseGradient = Brush.verticalGradient(
+            colors = listOf(Color(0xFF10151D), Color(0xFF0D1117), Color(0xFF0A0E13))
+        )
+        val backOpeningBrush = Brush.radialGradient(
+            colors = listOf(Color(0x594A7FB5), Color.Transparent),
+            center = Offset(w * 0.30f, h * 0.40f),
+            radius = w * 0.55f
+        )
+        val hookX = w * 0.40f
+        val hookPath = Path().apply {
+            moveTo(hookX, h * 0.345f)
+            lineTo(hookX, h * 0.375f)
+            cubicTo(
+                hookX, h * 0.405f,
+                hookX - w * 0.045f, h * 0.405f,
+                hookX - w * 0.045f, h * 0.378f
+            )
+            cubicTo(
+                hookX - w * 0.045f, h * 0.362f,
+                hookX - w * 0.032f, h * 0.356f,
+                hookX - w * 0.024f, h * 0.360f
+            )
+        }
+        val lamps = listOf(
+            Offset(w * 0.07f, h * 0.20f),
+            Offset(w * 0.30f, h * 0.13f),
+            Offset(w * 0.58f, h * 0.24f),
+            Offset(w * 0.93f, h * 0.18f),
+            Offset(w * 0.78f, h * 0.42f)
+        )
+        val lampGlowBrushes = lamps.map { c ->
+            Brush.radialGradient(
+                colors = listOf(orange.copy(alpha = 0.34f), Color.Transparent),
+                center = c, radius = w * 0.16f
+            )
+        }
+        val tealGlowPoints = listOf(
+            Offset(w * 0.135f, h * 0.47f),
+            Offset(w * 0.615f, h * 0.55f),
+            Offset(w * 0.885f, h * 0.63f)
+        )
+        val tealGlowBrushes = tealGlowPoints.map { c ->
+            Brush.radialGradient(
+                colors = listOf(teal.copy(alpha = 0.30f), Color.Transparent),
+                center = c, radius = w * 0.045f
+            )
+        }
+        val warmGlowBrush = Brush.radialGradient(
+            colors = listOf(Color(0x2EFF7A1A), Color.Transparent),
+            center = Offset(w * 0.32f, h * 0.46f),
+            radius = w * 0.58f
+        )
+        val floorGradient = Brush.verticalGradient(
+            colors = listOf(Color(0xFF141B24), Color(0xFF0B0F14)),
+            startY = horizon, endY = h
+        )
+        val reflectionBrush = Brush.verticalGradient(
+            colors = listOf(orange.copy(alpha = 0.16f), Color.Transparent),
+            startY = horizon, endY = h
+        )
+        val floorPoolBrush = Brush.radialGradient(
+            colors = listOf(Color(0x30FF7A1A), Color.Transparent),
+            center = Offset(w * 0.32f, h * 0.90f),
+            radius = w * 0.34f
+        )
+        val hazardStripes = buildList {
+            val bandH = 8.dp.toPx()
+            val stripe = 14f
+            var bx = -bandH
+            var orangeStripe = true
+            while (bx < w + bandH) {
+                val p = Path().apply {
+                    moveTo(bx, horizon)
+                    lineTo(bx + stripe, horizon)
+                    lineTo(bx + stripe - bandH, horizon + bandH)
+                    lineTo(bx - bandH, horizon + bandH)
+                    close()
+                }
+                add(p to if (orangeStripe) orange.copy(alpha = 0.75f) else Color(0xFF14171C))
+                bx += stripe
+                orangeStripe = !orangeStripe
+            }
+        }
+        val parkingStripes = buildList {
+            val markTop = h * 0.955f
+            val markH = h * 0.028f
+            var mx = -markH
+            var yellowStripe = true
+            while (mx < w + markH) {
+                val p = Path().apply {
+                    moveTo(mx, markTop)
+                    lineTo(mx + w * 0.045f, markTop)
+                    lineTo(mx + w * 0.045f - markH, markTop + markH)
+                    lineTo(mx - markH, markTop + markH)
+                    close()
+                }
+                add(
+                    p to if (yellowStripe) Color(0xFFD9A514).copy(alpha = 0.55f)
+                    else Color(0xFF10141A).copy(alpha = 0.8f)
+                )
+                mx += w * 0.045f
+                yellowStripe = !yellowStripe
+            }
+        }
+        val steamOvals = listOf(
+            Offset(w * 0.20f, h * 0.78f) to w * 0.30f,
+            Offset(w * 0.52f, h * 0.84f) to w * 0.36f,
+            Offset(w * 0.10f, h * 0.62f) to w * 0.22f
+        ).map { (c, r) ->
+            Triple(
+                c, r,
+                Brush.radialGradient(
+                    colors = listOf(Color.White.copy(alpha = 0.055f), Color.Transparent),
+                    center = c, radius = r
+                )
+            )
+        }
+        val scrimBrush = Brush.horizontalGradient(
+            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.45f)),
+            startX = w * 0.42f, endX = w
+        )
+        onDrawBehind {
+        if (size.width <= 0f || size.height <= 0f) return@onDrawBehind
 
         // Base: blue-black metal
         drawRect(
-            brush = Brush.verticalGradient(
-                colors = listOf(Color(0xFF10151D), Color(0xFF0D1117), Color(0xFF0A0E13))
-            )
+            brush = baseGradient
         )
 
         // Cold blue opening at the back (behind-left of the avatar)
         drawRect(
-            brush = Brush.radialGradient(
-                colors = listOf(Color(0x594A7FB5), Color.Transparent),
-                center = Offset(w * 0.30f, h * 0.40f),
-                radius = w * 0.55f
-            ),
+            brush = backOpeningBrush,
             topLeft = Offset(0f, 0f),
             size = androidx.compose.ui.geometry.Size(w * 0.72f, horizon)
         )
@@ -1209,7 +1351,6 @@ private fun HangarBackground(modifier: Modifier = Modifier) {
             size = androidx.compose.ui.geometry.Size(w * 0.62f, h * 0.022f)
         )
         drawLine(orange.copy(alpha = 0.35f), Offset(0f, h * 0.177f), Offset(w * 0.62f, h * 0.177f), strokeWidth = 2f)
-        val hookX = w * 0.40f
         drawLine(Color(0xFF55677C), Offset(hookX, h * 0.177f), Offset(hookX, h * 0.30f), strokeWidth = 2.5f)
         // Pulley block
         drawRect(
@@ -1224,20 +1365,6 @@ private fun HangarBackground(modifier: Modifier = Modifier) {
             style = Stroke(width = 2f)
         )
         // Hook curve
-        val hookPath = Path().apply {
-            moveTo(hookX, h * 0.345f)
-            lineTo(hookX, h * 0.375f)
-            cubicTo(
-                hookX, h * 0.405f,
-                hookX - w * 0.045f, h * 0.405f,
-                hookX - w * 0.045f, h * 0.378f
-            )
-            cubicTo(
-                hookX - w * 0.045f, h * 0.362f,
-                hookX - w * 0.032f, h * 0.356f,
-                hookX - w * 0.024f, h * 0.360f
-            )
-        }
         drawPath(hookPath, color = Color(0xFF6B7E94), style = Stroke(width = 5f))
 
         // Equipment silhouettes along the back wall (crates, tank)
@@ -1251,35 +1378,18 @@ private fun HangarBackground(modifier: Modifier = Modifier) {
             Offset(w * 0.615f, horizon - h * 0.10f), strokeWidth = 2f)
 
         // Orange point lamps with glow bleed (warm light sources)
-        val lamps = listOf(
-            Offset(w * 0.07f, h * 0.20f),
-            Offset(w * 0.30f, h * 0.13f),
-            Offset(w * 0.58f, h * 0.24f),
-            Offset(w * 0.93f, h * 0.18f),
-            Offset(w * 0.78f, h * 0.42f)
-        )
-        lamps.forEach { c ->
+        lamps.forEachIndexed { index, c ->
             drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(orange.copy(alpha = 0.34f), Color.Transparent),
-                    center = c, radius = w * 0.16f
-                ),
+                brush = lampGlowBrushes[index],
                 radius = w * 0.16f, center = c
             )
             drawCircle(amber.copy(alpha = 0.95f), radius = 4.5f, center = c)
             drawCircle(Color(0xFFFFE3B3), radius = 2f, center = c)
         }
         // Teal only as tiny status glow points
-        listOf(
-            Offset(w * 0.135f, h * 0.47f),
-            Offset(w * 0.615f, h * 0.55f),
-            Offset(w * 0.885f, h * 0.63f)
-        ).forEach { c ->
+        tealGlowPoints.forEachIndexed { index, c ->
             drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(teal.copy(alpha = 0.30f), Color.Transparent),
-                    center = c, radius = w * 0.045f
-                ),
+                brush = tealGlowBrushes[index],
                 radius = w * 0.045f, center = c
             )
             drawCircle(teal.copy(alpha = 0.9f), radius = 2.5f, center = c)
@@ -1287,21 +1397,14 @@ private fun HangarBackground(modifier: Modifier = Modifier) {
 
         // Warm glow behind the avatar (left side brighter)
         drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(Color(0x2EFF7A1A), Color.Transparent),
-                center = Offset(w * 0.32f, h * 0.46f),
-                radius = w * 0.58f
-            ),
+            brush = warmGlowBrush,
             radius = w * 0.58f,
             center = Offset(w * 0.32f, h * 0.46f)
         )
 
         // Floor
         drawRect(
-            brush = Brush.verticalGradient(
-                colors = listOf(Color(0xFF141B24), Color(0xFF0B0F14)),
-                startY = horizon, endY = h
-            ),
+            brush = floorGradient,
             topLeft = Offset(0f, horizon),
             size = androidx.compose.ui.geometry.Size(w, h - horizon)
         )
@@ -1315,77 +1418,33 @@ private fun HangarBackground(modifier: Modifier = Modifier) {
         // Wet reflections: soft vertical streaks under the lamps
         lamps.forEach { c ->
             drawRect(
-                brush = Brush.verticalGradient(
-                    colors = listOf(orange.copy(alpha = 0.16f), Color.Transparent),
-                    startY = horizon, endY = h
-                ),
+                brush = reflectionBrush,
                 topLeft = Offset(c.x - w * 0.012f, horizon),
                 size = androidx.compose.ui.geometry.Size(w * 0.024f, h - horizon)
             )
         }
         // Floor pool of light under the avatar
         drawOval(
-            brush = Brush.radialGradient(
-                colors = listOf(Color(0x30FF7A1A), Color.Transparent),
-                center = Offset(w * 0.32f, h * 0.90f),
-                radius = w * 0.34f
-            ),
+            brush = floorPoolBrush,
             topLeft = Offset(0f, h * 0.84f),
             size = androidx.compose.ui.geometry.Size(w * 0.64f, h * 0.12f)
         )
 
         // Hazard band divider at the horizon: 8dp tall, -45deg stripes
         // (#ff7a1a 14px / #14171c 14px)
-        val bandH = 8.dp.toPx()
-        val stripe = 14f
-        var bx = -bandH
-        var orangeStripe = true
-        while (bx < w + bandH) {
-            val p = Path().apply {
-                moveTo(bx, horizon)
-                lineTo(bx + stripe, horizon)
-                lineTo(bx + stripe - bandH, horizon + bandH)
-                lineTo(bx - bandH, horizon + bandH)
-                close()
-            }
-            drawPath(p, color = if (orangeStripe) orange.copy(alpha = 0.75f) else Color(0xFF14171C))
-            bx += stripe
-            orangeStripe = !orangeStripe
+        hazardStripes.forEach { (p, color) ->
+            drawPath(p, color = color)
         }
 
         // Parking marking: yellow x black diagonal stripes along the floor front
-        val markTop = h * 0.955f
-        val markH = h * 0.028f
-        var mx = -markH
-        var yellowStripe = true
-        while (mx < w + markH) {
-            val p = Path().apply {
-                moveTo(mx, markTop)
-                lineTo(mx + w * 0.045f, markTop)
-                lineTo(mx + w * 0.045f - markH, markTop + markH)
-                lineTo(mx - markH, markTop + markH)
-                close()
-            }
-            drawPath(
-                p,
-                color = if (yellowStripe) Color(0xFFD9A514).copy(alpha = 0.55f)
-                else Color(0xFF10141A).copy(alpha = 0.8f)
-            )
-            mx += w * 0.045f
-            yellowStripe = !yellowStripe
+        parkingStripes.forEach { (p, color) ->
+            drawPath(p, color = color)
         }
 
         // Thin steam near the floor / left equipment
-        listOf(
-            Offset(w * 0.20f, h * 0.78f) to w * 0.30f,
-            Offset(w * 0.52f, h * 0.84f) to w * 0.36f,
-            Offset(w * 0.10f, h * 0.62f) to w * 0.22f
-        ).forEach { (c, r) ->
+        steamOvals.forEach { (c, r, brush) ->
             drawOval(
-                brush = Brush.radialGradient(
-                    colors = listOf(Color.White.copy(alpha = 0.055f), Color.Transparent),
-                    center = c, radius = r
-                ),
+                brush = brush,
                 topLeft = Offset(c.x - r, c.y - r * 0.32f),
                 size = androidx.compose.ui.geometry.Size(r * 2f, r * 0.64f)
             )
@@ -1394,12 +1453,10 @@ private fun HangarBackground(modifier: Modifier = Modifier) {
         // Right-side scrim: one step darker under the log panel
         // (stands in for backdrop blur; keeps translucent log readable)
         drawRect(
-            brush = Brush.horizontalGradient(
-                colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.45f)),
-                startX = w * 0.42f, endX = w
-            )
+            brush = scrimBrush
         )
-    }
+        }
+        })
 }
 
 /** Log panel shape: 10dp chamfer on top-right and bottom-left corners. */

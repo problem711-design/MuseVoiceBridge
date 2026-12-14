@@ -27,7 +27,8 @@ class SpeechRecognizerHelper(private val context: Context) {
         onPartialResult: (String) -> Unit,
         onFinalResult: (String) -> Unit,
         onErrorMsg: (String) -> Unit,
-        onNoSpeech: () -> Unit = {}
+        onNoSpeech: () -> Unit = {},
+        onFinalResults: (List<String>) -> Unit = {}
     ) {
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
             onErrorMsg("音声認識機能がお使いの端末で利用できません")
@@ -80,7 +81,9 @@ class SpeechRecognizerHelper(private val context: Context) {
                 if (isStale()) return
                 _isListening.value = false
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                val text = matches?.firstOrNull()
+                val candidates = matches?.take(3) ?: emptyList()
+                val text = candidates.firstOrNull()
+                onFinalResults(candidates)
                 // 空結果でも必ずコールバックする（待ち側のハング防止）
                 onFinalResult(text ?: "")
             }
@@ -99,6 +102,7 @@ class SpeechRecognizerHelper(private val context: Context) {
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ja-JP")
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         }

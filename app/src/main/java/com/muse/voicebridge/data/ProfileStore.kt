@@ -8,6 +8,8 @@ import com.muse.voicebridge.model.ConnectionProfile
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import android.security.keystore.KeyGenParameterSpec
@@ -114,34 +116,75 @@ class ProfileStore(private val context: Context) {
         prefs[KEY_ACTIVE_ID] ?: "funnel"
     }
 
-    suspend fun getActiveProfile(): ConnectionProfile {
-        val list = profilesFlow.first()
-        val activeId = activeIdFlow.first()
+    companion object {
+        private val cacheMutex = Mutex()
+
+        @Volatile
+        private var cachedProfiles: List<ConnectionProfile>? = null
+
+        @Volatile
+        private var cachedActiveId: String? = null
+    }
+
+    private fun pickActiveProfile(list: List<ConnectionProfile>, activeId: String): ConnectionProfile {
         return list.firstOrNull { it.id == activeId } ?: list.first()
     }
 
+    suspend fun getActiveProfile(): ConnectionProfile {
+        val cachedList = cachedProfiles
+        val cachedId = cachedActiveId
+        if (cachedList != null && cachedId != null) {
+            return pickActiveProfile(cachedList, cachedId)
+        }
+        return cacheMutex.withLock {
+            val lockedList = cachedProfiles
+            val lockedId = cachedActiveId
+            if (lockedList != null && lockedId != null) {
+                pickActiveProfile(lockedList, lockedId)
+            } else {
+                val list = profilesFlow.first()
+                val activeId = activeIdFlow.first()
+                cachedProfiles = list
+                cachedActiveId = activeId
+                pickActiveProfile(list, activeId)
+            }
+        }
+    }
+
     suspend fun setActiveProfileId(id: String) {
-        context.dataStore.edit { it[KEY_ACTIVE_ID] = id }
+        cacheMutex.withLock {
+            context.dataStore.edit { it[KEY_ACTIVE_ID] = id }
+            if (cachedProfiles != null) {
+                cachedActiveId = id
+            }
+        }
     }
 
     suspend fun saveProfile(updated: ConnectionProfile) {
-        val current = profilesFlow.first().toMutableList()
-        val idx = current.indexOfFirst { it.id == updated.id }
-        val normalized = updated.copy(baseUrl = updated.baseUrl.trim().trimEnd('/'))
-        if (idx >= 0) current[idx] = normalized else current.add(normalized)
+        cacheMutex.withLock {
+            val current = profilesFlow.first().toMutableList()
+            val idx = current.indexOfFirst { it.id == updated.id }
+            val normalized = updated.copy(
+                baseUrl = updated.baseUrl.trim().trimEnd('/'),
+                token = updated.token.trim()
+            )
+            if (idx >= 0) current[idx] = normalized else current.add(normalized)
 
-        val arr = JSONArray()
-        for (p in current) {
-            arr.put(JSONObject().apply {
-                put("id", p.id)
-                put("name", p.name)
-                put("baseUrl", p.baseUrl)
-                put("token", encryptToken(p.token.trim()))
-            })
-        }
-        context.dataStore.edit {
-            it[KEY_PROFILES] = arr.toString()
-            it[KEY_ACTIVE_ID] = normalized.id
+            val arr = JSONArray()
+            for (p in current) {
+                arr.put(JSONObject().apply {
+                    put("id", p.id)
+                    put("name", p.name)
+                    put("baseUrl", p.baseUrl)
+                    put("token", encryptToken(p.token.trim()))
+                })
+            }
+            context.dataStore.edit {
+                it[KEY_PROFILES] = arr.toString()
+                it[KEY_ACTIVE_ID] = normalized.id
+            }
+            cachedProfiles = current.toList()
+            cachedActiveId = normalized.id
         }
     }
 }

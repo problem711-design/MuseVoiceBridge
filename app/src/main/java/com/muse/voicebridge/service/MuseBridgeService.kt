@@ -30,6 +30,7 @@ import com.muse.voicebridge.model.BridgeEvent
 import com.muse.voicebridge.model.ConnectionProfile
 import com.muse.voicebridge.model.ConnectionStatus
 import com.muse.voicebridge.model.SpeakPayload
+import com.muse.voicebridge.speech.AudioRoute
 import com.muse.voicebridge.ui.MainActivity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -38,6 +39,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -115,6 +117,10 @@ class MuseBridgeService : LifecycleService() {
     private val playbackSignal = Channel<Unit>(Channel.CONFLATED)
     private var playbackJob: Job? = null
     @Volatile private var playbackGeneration = 0
+    private val prefetchLock = Any()
+    private val prefetchJobs = mutableMapOf<Long, Job>()
+    private val prefetchCalls = mutableMapOf<Long, Call>()
+    private val prefetchFiles = mutableMapOf<Long, File>()
 
     // ---- 発話ゲート（Muse発話中はマイク聞き取りを完全停止する） ----
     // thinking/isPlaying/queuedCount だけでは拾ってしまう経路を塞ぐための期限群:
@@ -241,6 +247,9 @@ class MuseBridgeService : LifecycleService() {
         connectionJob?.cancel()
         heartbeatJob?.cancel()
         currentEventSource?.cancel()
+        clearAllPrefetch()
+        currentDownloadCall?.cancel()
+        currentDownloadCall = null
         playbackQueue.clear()
         playbackSignal.close()
         runCatching {
@@ -275,6 +284,7 @@ class MuseBridgeService : LifecycleService() {
         heartbeatJob?.cancel()
         playbackJob?.cancel()
         playbackJob = null
+        clearAllPrefetch()
         currentEventSource?.cancel()
         currentEventSource = null
         if (wakeLock?.isHeld == true) wakeLock?.release()
@@ -298,6 +308,7 @@ class MuseBridgeService : LifecycleService() {
     }
 
     private fun cleanupStaleAudioCache() {
+        clearAllPrefetch()
         runCatching {
             cacheDir.listFiles { file ->
                 file.isFile && file.name.startsWith("utter_") && file.name.endsWith(".wav")
@@ -515,8 +526,11 @@ class MuseBridgeService : LifecycleService() {
         heartbeatJob?.cancel()
         val hbUrl = "${profile.baseUrl.trim().trimEnd('/')}/api/heartbeat".toHttpUrlOrNull() ?: return
         heartbeatJob = lifecycleScope.launch(Dispatchers.IO) {
+            var consecutiveFailures = 0
             while (isActive && !isShuttingDown) {
-                runCatching {
+                if (currentProfile != profile) break
+                var failed = false
+                try {
                     // 自立モードの「ミュート中・再生中は発火しない」判定用に申告する
                     val stNow = BridgeEventBus.uiState.value
                     val hbBody = JSONObject().apply {
@@ -544,8 +558,25 @@ class MuseBridgeService : LifecycleService() {
                                         ?: st.jiritsu
                                 )
                             }
+                        } else {
+                            failed = true
                         }
                     }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    failed = true
+                }
+                if (failed) {
+                    consecutiveFailures++
+                    if (consecutiveFailures >= 2) {
+                        if (!authFailed && !isShuttingDown && currentProfile == profile) {
+                            reconnectNow()
+                        }
+                        break
+                    }
+                } else {
+                    consecutiveFailures = 0
                 }
                 delay(15_000)
             }
@@ -612,7 +643,7 @@ class MuseBridgeService : LifecycleService() {
      */
     private fun capSubtitleHoldToEchoGuard() {
         synchronized(speechGateLock) {
-            val cap = System.currentTimeMillis() + ECHO_GUARD_MS
+            val cap = System.currentTimeMillis() + AudioRoute.echoGuardMs(this)
             if (subtitleHoldUntilMs > cap) subtitleHoldUntilMs = cap
             refreshSpeechGateLocked()
         }
@@ -621,7 +652,7 @@ class MuseBridgeService : LifecycleService() {
     /** 字幕ホールドとPC宛て推定再生の両方を切り下げる（ブリッジ側停止時）。 */
     private fun capSpeechHoldsToEchoGuard() {
         synchronized(speechGateLock) {
-            val cap = System.currentTimeMillis() + ECHO_GUARD_MS
+            val cap = System.currentTimeMillis() + AudioRoute.echoGuardMs(this)
             if (subtitleHoldUntilMs > cap) subtitleHoldUntilMs = cap
             if (remoteSpeechUntilMs > cap) remoteSpeechUntilMs = cap
             refreshSpeechGateLocked()
@@ -638,7 +669,7 @@ class MuseBridgeService : LifecycleService() {
     private fun onPlaybackEnded() {
         synchronized(speechGateLock) {
             BridgeEventBus.recordPlaybackEnded()
-            val cap = System.currentTimeMillis() + ECHO_GUARD_MS
+            val cap = System.currentTimeMillis() + AudioRoute.echoGuardMs(this)
             echoGuardUntilMs = cap
             if (playbackQueue.isEmpty() && subtitleHoldUntilMs > cap) {
                 subtitleHoldUntilMs = cap
@@ -814,7 +845,7 @@ class MuseBridgeService : LifecycleService() {
                     payload.target == "pc" -> {
                         val until = System.currentTimeMillis() +
                             estimateSpeechMs(payload.text, payload.playbackSpeed) +
-                            ECHO_GUARD_MS
+                            AudioRoute.echoGuardMs(this)
                         holdRemoteSpeechGate(until)
                     }
                     payload.target == "phone" &&
@@ -862,12 +893,136 @@ class MuseBridgeService : LifecycleService() {
         val nowSec = System.currentTimeMillis() / 1000.0
         if (nowSec > payload.expiresAtEpochSec) return
         while (playbackQueue.size >= MAX_PLAYBACK_QUEUE) {
-            playbackQueue.pollFirst()
+            val dropped = playbackQueue.pollFirst() ?: break
+            discardPrefetch(dropped.seq)
         }
         playbackQueue.addLast(payload)
         BridgeEventBus.updateState { it.copy(queuedCount = playbackQueue.size) }
         refreshSpeechGate()
         playbackSignal.trySend(Unit)
+        startPrefetchFromQueue()
+    }
+
+    private fun validatedFullUrl(payload: SpeakPayload): okhttp3.HttpUrl? {
+        val relUrl = payload.wavUrl ?: return null
+        val profile = currentProfile ?: return null
+        if (!relUrl.startsWith("/") || relUrl.startsWith("//")) return null
+        val baseHttpUrl = profile.baseUrl.trim().toHttpUrlOrNull() ?: return null
+        val resolved = baseHttpUrl.resolve(relUrl) ?: return null
+        return if (resolved.scheme == baseHttpUrl.scheme &&
+            resolved.host == baseHttpUrl.host &&
+            resolved.port == baseHttpUrl.port
+        ) {
+            resolved
+        } else {
+            null
+        }
+    }
+
+    private fun startPrefetchFromQueue(excludingSeq: Long? = null) {
+        if (isShuttingDown) return
+        val nowSec = System.currentTimeMillis() / 1000.0
+        val candidates = playbackQueue.toList().take(2).filter {
+            it.seq != 0L && it.seq != excludingSeq && nowSec <= it.expiresAtEpochSec
+        }
+        for (item in candidates) {
+            val seq = item.seq
+            val fullUrl = validatedFullUrl(item) ?: continue
+            val profile = currentProfile ?: continue
+            val generation = playbackGeneration
+            val file = File(cacheDir, "utter_prefetch_${seq}_${System.currentTimeMillis()}.wav")
+            val selfRef = java.util.concurrent.atomic.AtomicReference<Job?>()
+            val job = lifecycleScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+                var stored = false
+                var call: Call? = null
+                try {
+                    val wavReq = Request.Builder()
+                        .url(fullUrl)
+                        .header("Authorization", "Bearer ${profile.token}")
+                        .build()
+                    val newCall = apiClient.newCall(wavReq)
+                    call = newCall
+                    synchronized(prefetchLock) { prefetchCalls[seq] = newCall }
+                    var ok = false
+                    newCall.execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            resp.body?.byteStream()?.use { input ->
+                                file.outputStream().use { output -> input.copyTo(output) }
+                            }
+                            ok = file.exists() && file.length() > 0L
+                        }
+                    }
+                    if (ok && !isShuttingDown && generation == playbackGeneration) {
+                        synchronized(prefetchLock) {
+                            if (!isShuttingDown && generation == playbackGeneration &&
+                                !prefetchFiles.containsKey(seq)
+                            ) {
+                                prefetchFiles[seq] = file
+                                stored = true
+                            }
+                        }
+                    }
+                } catch (_: CancellationException) {
+                } catch (_: Exception) {
+                } finally {
+                    synchronized(prefetchLock) {
+                        if (prefetchJobs[seq] === selfRef.get()) {
+                            prefetchJobs.remove(seq)
+                        }
+                        if (prefetchCalls[seq] === call) {
+                            prefetchCalls.remove(seq)
+                        }
+                    }
+                    if (!stored) file.delete()
+                }
+            }
+            selfRef.set(job)
+            var shouldStart = false
+            synchronized(prefetchLock) {
+                if (!isShuttingDown && !prefetchJobs.containsKey(seq) &&
+                    !prefetchFiles.containsKey(seq)
+                ) {
+                    prefetchJobs[seq] = job
+                    shouldStart = true
+                }
+            }
+            if (shouldStart) {
+                job.start()
+            } else {
+                job.cancel()
+            }
+        }
+    }
+
+    private fun discardPrefetch(seq: Long) {
+        val job: Job?
+        val call: Call?
+        val file: File?
+        synchronized(prefetchLock) {
+            job = prefetchJobs.remove(seq)
+            call = prefetchCalls.remove(seq)
+            file = prefetchFiles.remove(seq)
+        }
+        job?.cancel()
+        call?.cancel()
+        file?.delete()
+    }
+
+    private fun clearAllPrefetch() {
+        val jobs: List<Job>
+        val calls: List<Call>
+        val files: List<File>
+        synchronized(prefetchLock) {
+            jobs = prefetchJobs.values.toList()
+            calls = prefetchCalls.values.toList()
+            files = prefetchFiles.values.toList()
+            prefetchJobs.clear()
+            prefetchCalls.clear()
+            prefetchFiles.clear()
+        }
+        jobs.forEach { it.cancel() }
+        calls.forEach { it.cancel() }
+        files.forEach { it.delete() }
     }
 
     private fun startPlaybackLoop() {
@@ -875,6 +1030,7 @@ class MuseBridgeService : LifecycleService() {
             while (playbackSignal.receiveCatching().isSuccess) {
                 while (!isShuttingDown) {
                     val item = playbackQueue.pollFirst() ?: break
+                    startPrefetchFromQueue(excludingSeq = item.seq)
                     // ダウンロード中も「再生中」扱いにする。文の合間で isPlaying と
                     // queuedCount が同時に0になる隙間があると、ハンズフリーが
                     // 聞き取りを再開して次の文を拾ってしまうため。
@@ -884,6 +1040,7 @@ class MuseBridgeService : LifecycleService() {
                     refreshSpeechGate()
                     val nowSec = System.currentTimeMillis() / 1000.0
                     if (nowSec > item.expiresAtEpochSec) {
+                        discardPrefetch(item.seq)
                         if (playbackQueue.isEmpty()) {
                             BridgeEventBus.updateState { it.copy(isPlaying = false) }
                             onPlaybackEnded()
@@ -919,24 +1076,58 @@ class MuseBridgeService : LifecycleService() {
 
                     val playbackGen = playbackGeneration
                     val tempFile = File(cacheDir, "utter_${item.seq}_${System.currentTimeMillis()}.wav")
+                    var playbackFile: File? = null
                     try {
-                        val wavReq = Request.Builder()
-                            .url(fullUrl)
-                            .header("Authorization", "Bearer ${profile.token}")
-                            .build()
-                        val call = apiClient.newCall(wavReq)
-                        currentDownloadCall = call
-                        call.execute().use { resp ->
-                            if (!resp.isSuccessful) return@use
-                            resp.body?.byteStream()?.use { input ->
-                                tempFile.outputStream().use { output -> input.copyTo(output) }
+                        val prefetchJob: Job? = if (item.seq != 0L) {
+                            synchronized(prefetchLock) { prefetchJobs[item.seq] }
+                        } else {
+                            null
+                        }
+                        if (prefetchJob != null) {
+                            try {
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                                    prefetchJob.join()
+                                }
+                            } catch (_: CancellationException) {
                             }
                         }
-                        if (tempFile.exists() && tempFile.length() > 0L && !isShuttingDown &&
+                        val prefetchedFile: File? = if (item.seq != 0L) {
+                            synchronized(prefetchLock) { prefetchFiles.remove(item.seq) }
+                        } else {
+                            null
+                        }
+                        if (prefetchedFile != null) {
+                            if (prefetchedFile.exists() && prefetchedFile.length() > 0L) {
+                                playbackFile = prefetchedFile
+                            } else {
+                                prefetchedFile.delete()
+                            }
+                        }
+                        if (playbackFile == null && !isShuttingDown &&
+                            playbackGen == playbackGeneration
+                        ) {
+                            val wavReq = Request.Builder()
+                                .url(fullUrl)
+                                .header("Authorization", "Bearer ${profile.token}")
+                                .build()
+                            val call = apiClient.newCall(wavReq)
+                            currentDownloadCall = call
+                            call.execute().use { resp ->
+                                if (!resp.isSuccessful) return@use
+                                resp.body?.byteStream()?.use { input ->
+                                    tempFile.outputStream().use { output -> input.copyTo(output) }
+                                }
+                            }
+                            if (tempFile.exists() && tempFile.length() > 0L) {
+                                playbackFile = tempFile
+                            }
+                        }
+                        val fileToPlay = playbackFile
+                        if (fileToPlay != null && !isShuttingDown &&
                             playbackGen == playbackGeneration &&
                             !BridgeEventBus.uiState.value.localMuted
                         ) {
-                            playFileAndWait(tempFile, item.playbackSpeed, item.text, item.seq)
+                            playFileAndWait(fileToPlay, item.playbackSpeed, item.text, item.seq)
                         }
                     } catch (_: CancellationException) {
                         return@launch
@@ -945,6 +1136,10 @@ class MuseBridgeService : LifecycleService() {
                     } finally {
                         currentDownloadCall = null
                         tempFile.delete()
+                        val playedFile = playbackFile
+                        if (playedFile != null && playedFile != tempFile) {
+                            playedFile.delete()
+                        }
                     }
                     // キューが空なら再生終了として記録（残響ガードの起点）。
                     // 次の文がある場合は isPlaying=true のまま隙間を作らない。
@@ -1050,6 +1245,7 @@ class MuseBridgeService : LifecycleService() {
     private fun clearPlaybackAndStop(updateNotif: Boolean = true) {
         playbackGeneration++
         playbackQueue.clear()
+        clearAllPrefetch()
         currentDownloadCall?.cancel()
         currentDownloadCall = null
         val stopAction = {

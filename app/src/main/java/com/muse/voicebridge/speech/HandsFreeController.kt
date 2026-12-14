@@ -40,6 +40,7 @@ class HandsFreeController(
      * 認識セッションが自分の声を掴んでしまう経路が残るための対策。
      */
     private val speechGate: StateFlow<Boolean>? = null,
+    private val echoGuardMs: () -> Long = { ECHO_GUARD_DELAY_MS },
 ) {
     private val _state = MutableStateFlow(HandsFreeState.OFF)
     val state: StateFlow<HandsFreeState> = _state.asStateFlow()
@@ -76,7 +77,7 @@ class HandsFreeController(
     private var lastDiscardedEchoAtMs = 0L
 
     private sealed interface ListenOutcome {
-        data class Final(val text: String) : ListenOutcome
+        data class Final(val text: String, val candidates: List<String> = emptyList()) : ListenOutcome
         data object NoSpeech : ListenOutcome
         data class Error(val message: String) : ListenOutcome
 
@@ -171,7 +172,10 @@ class HandsFreeController(
                 is ListenOutcome.Final -> {
                     consecutiveErrors = 0
                     val trimmed = outcome.text.trim()
-                    if (trimmed.length <= MIN_VALID_LENGTH) {
+                    val withoutTrailingPunctuation = trimmed.trimEnd('。', '！', '？', '!', '?', '、', ',', '.', '‥', '…')
+                    if (trimmed.length <= MIN_VALID_LENGTH &&
+                        withoutTrailingPunctuation !in SHORT_REPLY_WHITELIST
+                    ) {
                         continue
                     }
 
@@ -185,13 +189,16 @@ class HandsFreeController(
 
                     // 直近の自分の発話と高い類似なら自己拾いとして捨てる。
                     // ただし破棄直後の同一文の言い直しは通す。
-                    if (EchoGuard.isSelfEcho(trimmed, recentSpokenTexts()) &&
-                        !isRepeatOfJustDiscardedEcho(trimmed)
+                    val candidates = (outcome.candidates.ifEmpty { listOf(trimmed) }).take(3)
+                    if (!isRepeatOfJustDiscardedEcho(trimmed) &&
+                        candidates.any { candidate ->
+                            EchoGuard.isSelfEcho(candidate.trim(), recentSpokenTexts())
+                        }
                     ) {
                         discardAsEcho(trimmed)
                         // 残響の尾を拾い直さないよう短く待ってから聞き取り再開
                         _state.value = HandsFreeState.ECHO_GUARD
-                        delay(ECHO_DISCARD_GUARD_MS)
+                        delay(minOf(ECHO_DISCARD_GUARD_MS, echoGuardMs()))
                         continue
                     }
 
@@ -251,10 +258,10 @@ class HandsFreeController(
                 _state.value = HandsFreeState.WAITING_REPLY
                 delay(BUSY_POLL_INTERVAL_MS)
                 // busyが終わった時点から数え直す
-                guardUntilMs = System.currentTimeMillis() + ECHO_GUARD_DELAY_MS
+                guardUntilMs = System.currentTimeMillis() + echoGuardMs()
                 continue
             }
-            val deadlineMs = maxOf(guardUntilMs, lastPlaybackEndedAtMs() + ECHO_GUARD_DELAY_MS)
+            val deadlineMs = maxOf(guardUntilMs, lastPlaybackEndedAtMs() + echoGuardMs())
             val remainingMs = deadlineMs - System.currentTimeMillis()
             if (remainingMs <= 0L) return
             _state.value = HandsFreeState.ECHO_GUARD
@@ -269,7 +276,7 @@ class HandsFreeController(
     /** 再生終了から残響ガード時間以内か。 */
     private fun isWithinEchoGuardWindow(nowMs: Long = System.currentTimeMillis()): Boolean {
         val endedAt = lastPlaybackEndedAtMs()
-        return endedAt > 0L && nowMs - endedAt < ECHO_GUARD_DELAY_MS
+        return endedAt > 0L && nowMs - endedAt < echoGuardMs()
     }
 
     private fun discardAsEcho(text: String) {
@@ -361,9 +368,15 @@ class HandsFreeController(
                             }
                         }
                     },
-                    onFinalResult = { finalText ->
+                    onFinalResult = {},
+                    onFinalResults = { candidates ->
                         if (isSessionActive && currentAttemptId == attemptId) {
-                            finish(ListenOutcome.Final(finalText))
+                            finish(
+                                ListenOutcome.Final(
+                                    candidates.firstOrNull() ?: "",
+                                    candidates.take(3)
+                                )
+                            )
                         }
                     },
                     onErrorMsg = { errorMsg ->
@@ -408,6 +421,10 @@ class HandsFreeController(
 
     private companion object {
         const val MIN_VALID_LENGTH = 2
+        val SHORT_REPLY_WHITELIST: Set<String> = setOf(
+            "はい", "うん", "ええ", "いい", "だめ", "むり", "まって", "そう", "やだ",
+            "良い", "駄目", "無理", "待って", "嫌だ"
+        )
         const val BUSY_POLL_INTERVAL_MS = 300L
 
         /** 聞き取り中にbusy化を検知する間隔。短いほど自己拾いしにくい。 */

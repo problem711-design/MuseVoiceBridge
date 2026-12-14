@@ -4,10 +4,17 @@ import android.content.Context
 import com.muse.voicebridge.api.BridgeApiClient
 import com.muse.voicebridge.model.AvatarInfo
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import org.json.JSONObject
 import java.io.File
+import java.security.MessageDigest
 import java.util.UUID
 
 /**
@@ -120,8 +127,19 @@ class AvatarStore(context: Context) {
         val destDir = File(root, avatar.id)
         try {
             tmpDir.mkdirs()
-            var count = 0
-            for (file in pkg.files) {
+            fun sha256Of(target: File): String {
+                val digest = MessageDigest.getInstance("SHA-256")
+                val buffer = ByteArray(8192)
+                target.inputStream().use { input ->
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        if (read > 0) digest.update(buffer, 0, read)
+                    }
+                }
+                return digest.digest().joinToString("") { "%02x".format(it) }
+            }
+            val validatedFiles = pkg.files.map { file ->
                 // "." / ".." セグメントは URL 組み立て時に別パスへ化けるため弾く
                 if (file.path.split('/', '\\').any { it.isEmpty() || it == "." || it == ".." }) {
                     return Result.failure(IllegalStateException("不正なファイルパス: ${file.path}"))
@@ -134,18 +152,57 @@ class AvatarStore(context: Context) {
                 if (file.size < 0 || file.sha256.isBlank()) {
                     return Result.failure(IllegalStateException("マニフェスト不正: ${file.path}"))
                 }
-                out.parentFile?.mkdirs()
-                val (size, sha256) = BridgeApiClient.downloadAvatarFileTo(
-                    baseUrl, token, avatar.id, file.path, out, file.size
-                ).getOrElse { return Result.failure(it) }
-                if (size != file.size) {
-                    return Result.failure(IllegalStateException("サイズ不一致: ${file.path}"))
-                }
-                if (!sha256.equals(file.sha256, ignoreCase = true)) {
-                    return Result.failure(IllegalStateException("ハッシュ不一致: ${file.path}"))
-                }
-                count++
+                file to out
             }
+            try {
+                coroutineScope {
+                    val semaphore = Semaphore(4)
+                    val mkdirLock = Any()
+                    validatedFiles.map { (file, out) ->
+                        async(Dispatchers.IO) {
+                            semaphore.withPermit {
+                                synchronized(mkdirLock) {
+                                    out.parentFile?.mkdirs()
+                                }
+                                val existing = File(destDir, file.path).canonicalFile
+                                val destPrefix = destDir.canonicalFile.path + File.separator
+                                val canReuse = existing.path.startsWith(destPrefix) &&
+                                    existing.isFile &&
+                                    existing.length() == file.size &&
+                                    sha256Of(existing).equals(file.sha256, ignoreCase = true)
+                                if (canReuse) {
+                                    existing.inputStream().use { input ->
+                                        out.outputStream().use { output ->
+                                            input.copyTo(output)
+                                        }
+                                    }
+                                    if (out.length() != file.size) {
+                                        throw IllegalStateException("サイズ不一致: ${file.path}")
+                                    }
+                                    if (!sha256Of(out).equals(file.sha256, ignoreCase = true)) {
+                                        throw IllegalStateException("ハッシュ不一致: ${file.path}")
+                                    }
+                                } else {
+                                    val (size, sha256) = BridgeApiClient.downloadAvatarFileTo(
+                                        baseUrl, token, avatar.id, file.path, out, file.size
+                                    ).getOrElse { throw it }
+                                    if (size != file.size) {
+                                        throw IllegalStateException("サイズ不一致: ${file.path}")
+                                    }
+                                    if (!sha256.equals(file.sha256, ignoreCase = true)) {
+                                        throw IllegalStateException("ハッシュ不一致: ${file.path}")
+                                    }
+                                }
+                            }
+                        }
+                    }.awaitAll()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                return Result.failure(e)
+            }
+            val count = validatedFiles.size
             // 宣言ファイル自体の ID も要求と一致すること
             val declId = runCatching {
                 JSONObject(File(tmpDir, "avatar.json").readText()).optString("id", "")
