@@ -38,8 +38,36 @@ class ContractTest {
 
     /** contract.json の phone 面ルートだけを抜く（他面のパスで合格させない）。 */
     private fun phoneContractPaths(): List<String> {
-        val phoneSection = contractJson.substringAfter("\"phone\": [")
-            .substringBefore("\n ],")
+        // 文字列リテラル内の括弧に惑わされないよう、深さカウンタで "phone" 配列の
+        // 開始 '[' から対応する ']' までを正確に切り出す（終端の字下げ・カンマに依存しない）。
+        val keyIdx = contractJson.indexOf("\"phone\"")
+        require(keyIdx >= 0) { "\"phone\" が contract.json に無い" }
+        val start = contractJson.indexOf('[', keyIdx)
+        require(start >= 0) { "\"phone\" の配列開始が見つからない" }
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var end = -1
+        for (i in start until contractJson.length) {
+            val c = contractJson[i]
+            if (inString) {
+                if (escaped) escaped = false
+                else if (c == '\\') escaped = true
+                else if (c == '"') inString = false
+            } else if (c == '"') {
+                inString = true
+            } else if (c == '[' || c == '{') {
+                depth++
+            } else if (c == ']' || c == '}') {
+                depth--
+                if (depth == 0) {
+                    end = i
+                    break
+                }
+            }
+        }
+        require(end > start) { "\"phone\" 配列の終端が見つからない" }
+        val phoneSection = contractJson.substring(start, end + 1)
         return Regex(""""path":\s*"([^"]+)"""")
             .findAll(phoneSection).map { it.groupValues[1] }.toList()
     }

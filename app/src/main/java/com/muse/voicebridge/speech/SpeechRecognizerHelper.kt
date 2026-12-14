@@ -26,7 +26,8 @@ class SpeechRecognizerHelper(private val context: Context) {
     fun startListening(
         onPartialResult: (String) -> Unit,
         onFinalResult: (String) -> Unit,
-        onErrorMsg: (String) -> Unit
+        onErrorMsg: (String) -> Unit,
+        onNoSpeech: () -> Unit = {}
     ) {
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
             onErrorMsg("音声認識機能がお使いの端末で利用できません")
@@ -57,6 +58,12 @@ class SpeechRecognizerHelper(private val context: Context) {
                 if (isStale()) return
                 _isListening.value = false
                 // 発話ゲート等でキャンセル済みのセッションのエラーは通知しない
+                if (error == SpeechRecognizer.ERROR_NO_MATCH ||
+                    error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                ) {
+                    onNoSpeech()
+                    return
+                }
                 val message = when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH -> "音声が聞き取れませんでした"
                     SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "音声入力がタイムアウトしました"
@@ -112,6 +119,14 @@ class SpeechRecognizerHelper(private val context: Context) {
         sessionGeneration++
         _isListening.value = false
         runCatching { speechRecognizer?.cancel() }
+    }
+
+    fun currentSessionGeneration(): Long = sessionGeneration
+
+    fun stopListeningIfGeneration(generation: Long) {
+        if (sessionGeneration == generation) {
+            stopListening()
+        }
     }
 
     fun destroy() {

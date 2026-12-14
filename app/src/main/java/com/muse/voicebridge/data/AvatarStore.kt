@@ -24,6 +24,20 @@ class AvatarStore(context: Context) {
     /** ローカル再生用: ダウンロード済み素材の解決・一覧合成。 */
     val localFiles = LocalAvatarFiles(root)
 
+    init {
+        cleanupStaleWorkingDirs()
+    }
+
+    /** 強制終了等で残ったダウンロード作業ディレクトリ (.tmp-* / .bak-*) を掃除する。 */
+    private fun cleanupStaleWorkingDirs() {
+        runCatching {
+            root.mkdirs()
+            root.listFiles()
+                ?.filter { it.isDirectory && (it.name.startsWith(".tmp-") || it.name.startsWith(".bak-")) }
+                ?.forEach { it.deleteRecursively() }
+        }
+    }
+
     var selectedAvatarId: String?
         get() = prefs.getString("selected_avatar", null)
         set(value) {
@@ -101,7 +115,7 @@ class AvatarStore(context: Context) {
         if (pkg.files.none { it.path == "avatar.json" }) {
             return Result.failure(IllegalStateException("avatar.json がパッケージに含まれていません"))
         }
-        root.mkdirs()
+        cleanupStaleWorkingDirs()
         val tmpDir = File(root, ".tmp-${avatar.id}-${UUID.randomUUID()}")
         val destDir = File(root, avatar.id)
         try {
@@ -109,7 +123,7 @@ class AvatarStore(context: Context) {
             var count = 0
             for (file in pkg.files) {
                 // "." / ".." セグメントは URL 組み立て時に別パスへ化けるため弾く
-                if (file.path.split('/').any { it.isEmpty() || it == "." || it == ".." }) {
+                if (file.path.split('/', '\\').any { it.isEmpty() || it == "." || it == ".." }) {
                     return Result.failure(IllegalStateException("不正なファイルパス: ${file.path}"))
                 }
                 // パストラバーサル防止: 相対パスが tmpDir の外に出ないこと
@@ -122,7 +136,7 @@ class AvatarStore(context: Context) {
                 }
                 out.parentFile?.mkdirs()
                 val (size, sha256) = BridgeApiClient.downloadAvatarFileTo(
-                    baseUrl, token, avatar.id, file.path, out
+                    baseUrl, token, avatar.id, file.path, out, file.size
                 ).getOrElse { return Result.failure(it) }
                 if (size != file.size) {
                     return Result.failure(IllegalStateException("サイズ不一致: ${file.path}"))
@@ -163,7 +177,7 @@ class AvatarStore(context: Context) {
     }
 
     companion object {
-        private val AVATAR_ID_REGEX = Regex("^[a-z0-9][a-z0-9-]{0,31}$")
+        private val AVATAR_ID_REGEX = LocalAvatarFiles.AVATAR_ID_REGEX
         private val downloadMutex = Mutex()
     }
 }

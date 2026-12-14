@@ -77,6 +77,7 @@ class HandsFreeController(
 
     private sealed interface ListenOutcome {
         data class Final(val text: String) : ListenOutcome
+        data object NoSpeech : ListenOutcome
         data class Error(val message: String) : ListenOutcome
 
         /** 聞き取り中に再生（busy）が始まったため中断した。[partialText] は途中までの認識結果。 */
@@ -212,6 +213,11 @@ class HandsFreeController(
                         discardAsEcho(partial)
                     }
                     waitWhileBusyAndEchoGuard()
+                }
+
+                is ListenOutcome.NoSpeech -> {
+                    if (!isSessionActive) break
+                    delay(ERROR_RETRY_DELAY_MS)
                 }
 
                 is ListenOutcome.Error -> {
@@ -361,6 +367,11 @@ class HandsFreeController(
                             finish(ListenOutcome.Error(errorMsg))
                         }
                     },
+                    onNoSpeech = {
+                        if (isSessionActive && currentAttemptId == attemptId) {
+                            finish(ListenOutcome.NoSpeech)
+                        }
+                    },
                 )
             }
         }
@@ -373,11 +384,12 @@ class HandsFreeController(
     }
 
     private fun stopHelperSafely() {
+        val generation = helper.currentSessionGeneration()
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            helper.stopListening()
+            helper.stopListeningIfGeneration(generation)
         } else {
             scope.launch(Dispatchers.Main.immediate) {
-                helper.stopListening()
+                helper.stopListeningIfGeneration(generation)
             }
         }
     }

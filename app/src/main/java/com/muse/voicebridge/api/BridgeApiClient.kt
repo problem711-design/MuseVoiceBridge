@@ -57,10 +57,12 @@ object BridgeApiClient {
     }
 
     private fun buildEndpointUrl(baseUrl: String, path: String): String {
-        val normalized = baseUrl.trim().trimEnd('/')
-        val full = "$normalized$path"
-        requireNotNull(full.toHttpUrlOrNull()) { "接続先URLの形式が正しくありません" }
-        return full
+        val base = baseUrl.trim().toHttpUrlOrNull()
+        requireNotNull(base) { "接続先URLの形式が正しくありません" }
+        require(base.host.isNotBlank()) { "接続先URLの形式が正しくありません" }
+        val resolved = base.resolve(path)
+        requireNotNull(resolved) { "接続先URLの形式が正しくありません" }
+        return resolved.toString()
     }
 
     /** 動的セグメント（ID・相対パス等）をエンコードして組み立てる。 */
@@ -295,6 +297,23 @@ object BridgeApiClient {
             }
         }
 
+    /** ネイティブ再生の終了をブリッジへ通知する（playback_started の対）。 */
+    suspend fun notifyPlaybackFinished(baseUrl: String, token: String, seq: Long): Result<Boolean> =
+        withContext(Dispatchers.IO) {
+            runCatchingCancellable {
+                val url = buildEndpointUrl(baseUrl, "/api/playback_finished")
+                val json = JSONObject().apply { put("seq", seq) }
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer $token")
+                    .post(json.toString().toRequestBody(jsonMediaType))
+                    .build()
+                quickClient.newCall(req).execute().use { resp ->
+                    resp.isSuccessful
+                }
+            }
+        }
+
     suspend fun sendStop(baseUrl: String, token: String): Result<Boolean> =
         withContext(Dispatchers.IO) {
             runCatchingCancellable {
@@ -403,7 +422,8 @@ object BridgeApiClient {
      * 実サイズと SHA-256 を返す（全量をメモリに載せない）。
      */
     suspend fun downloadAvatarFileTo(
-        baseUrl: String, token: String, avatarId: String, relPath: String, outFile: File
+        baseUrl: String, token: String, avatarId: String, relPath: String, outFile: File,
+        expectedSize: Long = -1L
     ): Result<Pair<Long, String>> = withContext(Dispatchers.IO) {
         runCatchingCancellable {
             val segments = listOf("api", "avatars", avatarId, "files") +
@@ -425,6 +445,9 @@ object BridgeApiClient {
                         while (true) {
                             val read = input.read(buffer)
                             if (read < 0) break
+                            if (expectedSize >= 0 && total + read > expectedSize) {
+                                error("ダウンロードサイズ上限超過: $avatarId/$relPath")
+                            }
                             digest.update(buffer, 0, read)
                             output.write(buffer, 0, read)
                             total += read

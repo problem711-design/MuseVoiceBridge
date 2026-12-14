@@ -104,7 +104,7 @@ class MuseBridgeService : LifecycleService() {
     @Volatile private var connectionGeneration = 0
     @Volatile private var authFailed = false
     @Volatile private var currentDownloadCall: Call? = null
-    private val recentSpeakSeqs = ArrayDeque<Long>()
+    private val recentSpeakSeqs = ArrayDeque<Pair<Long, String>>()
     private var heartbeatJob: Job? = null
     private var currentEventSource: EventSource? = null
     @Volatile
@@ -113,6 +113,8 @@ class MuseBridgeService : LifecycleService() {
     private var isShuttingDown = false
     private val playbackQueue = ConcurrentLinkedDeque<SpeakPayload>()
     private val playbackSignal = Channel<Unit>(Channel.CONFLATED)
+    private var playbackJob: Job? = null
+    @Volatile private var playbackGeneration = 0
 
     // ---- 発話ゲート（Muse発話中はマイク聞き取りを完全停止する） ----
     // thinking/isPlaying/queuedCount だけでは拾ってしまう経路を塞ぐための期限群:
@@ -139,7 +141,12 @@ class MuseBridgeService : LifecycleService() {
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            if (!isShuttingDown && !authFailed && BridgeEventBus.uiState.value.status != ConnectionStatus.CONNECTED) {
+            val status = BridgeEventBus.uiState.value.status
+            if (!isShuttingDown && !authFailed &&
+                status != ConnectionStatus.CONNECTED &&
+                status != ConnectionStatus.CONNECTING &&
+                status != ConnectionStatus.RECONNECTING
+            ) {
                 reconnectNow()
             }
         }
@@ -173,7 +180,6 @@ class MuseBridgeService : LifecycleService() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MuseVoiceBridge::SseLock").apply {
             setReferenceCounted(false)
-            acquire(60 * 60 * 1000L)
         }
 
         player = ExoPlayer.Builder(this)
@@ -213,6 +219,8 @@ class MuseBridgeService : LifecycleService() {
                     }
                 }
                 updateNotification()
+                // ミュート状態の申告を即時通知する（heartbeat は先頭で即送信される）
+                currentProfile?.let { startHeartbeatLoop(it) }
             }
             ACTION_SHUTDOWN -> shutdownService()
         }
@@ -259,11 +267,15 @@ class MuseBridgeService : LifecycleService() {
     private fun shutdownService() {
         if (isShuttingDown) return
         isShuttingDown = true
+        playbackGeneration++
         clearSpeechGate()
         connectionJob?.cancel()
         heartbeatJob?.cancel()
+        playbackJob?.cancel()
+        playbackJob = null
         currentEventSource?.cancel()
         currentEventSource = null
+        if (wakeLock?.isHeld == true) wakeLock?.release()
         clearPlaybackAndStop(updateNotif = false)
         stopForeground(STOP_FOREGROUND_REMOVE)
         getSystemService(NotificationManager::class.java).cancel(NOTIF_ID)
@@ -399,6 +411,7 @@ class MuseBridgeService : LifecycleService() {
                 override fun onOpen(eventSource: EventSource, response: Response) {
                     if (generation != connectionGeneration) return
                     everConnected = true
+                    if (wakeLock?.isHeld == false) wakeLock?.acquire()
                     synchronized(recentSpeakSeqs) { recentSpeakSeqs.clear() }
                     BridgeEventBus.updateState {
                         it.copy(
@@ -425,7 +438,9 @@ class MuseBridgeService : LifecycleService() {
                         if (chRes != null) {
                             BridgeEventBus.updateState { st ->
                                 st.copy(
-                                    selectedChannel = chRes.first,
+                                    selectedChannel = st.selectedChannel
+                                        .takeIf { sel -> chRes.second.any { it.id == sel } }
+                                        ?: chRes.first,
                                     availableChannels = chRes.second
                                 )
                             }
@@ -449,6 +464,7 @@ class MuseBridgeService : LifecycleService() {
                 override fun onClosed(eventSource: EventSource) {
                     if (generation == connectionGeneration) {
                         heartbeatJob?.cancel()
+                        if (wakeLock?.isHeld == true) wakeLock?.release()
                         // 切断したら thinking と字幕ホールドを残さない
                         // （idle が来ないまま最長60秒聞き取り再開できないのを防ぐ）。
                         // スマホ再生中なら isPlaying、PC再生中なら推定再生期限で
@@ -465,6 +481,7 @@ class MuseBridgeService : LifecycleService() {
                         return
                     }
                     heartbeatJob?.cancel()
+                    if (wakeLock?.isHeld == true) wakeLock?.release()
                     val code = response?.code
                     if (code == 401 || code == 403) authFailed = true
                     val msg = when (code) {
@@ -527,7 +544,6 @@ class MuseBridgeService : LifecycleService() {
                         }
                     }
                 }
-                if (wakeLock?.isHeld == false) wakeLock?.acquire(60 * 60 * 1000L)
                 delay(15_000)
             }
         }
@@ -688,9 +704,10 @@ class MuseBridgeService : LifecycleService() {
             "subtitle" -> {
                 val text = obj.optString("text", "")
                 val role = obj.optString("role", "muse")
-                // 自己拾い判定用に自分の発話テキストを保持（ミュート時は音が出ないので除く）
+                // 自己拾い判定用に自分の発話テキストを保持（speak 受信時と条件を統一）
+                val stNow = BridgeEventBus.uiState.value
                 if (role != "user" && role != "system" &&
-                    !BridgeEventBus.uiState.value.localMuted
+                    !(stNow.routeTarget == "phone" && stNow.localMuted)
                 ) {
                     BridgeEventBus.recordSpokenText(text)
                 }
@@ -772,9 +789,10 @@ class MuseBridgeService : LifecycleService() {
                         .takeIf { it.isFinite() && it in 0.5..2.0 }?.toFloat() ?: 1f
                 )
                 synchronized(recentSpeakSeqs) {
-                    if (payload.seq != 0L && recentSpeakSeqs.contains(payload.seq)) return
-                    if (payload.seq != 0L) {
-                        recentSpeakSeqs.addLast(payload.seq)
+                    val key = payload.seq to payload.target
+                    if (payload.seq != 0L && recentSpeakSeqs.contains(key)) return
+                    if (payload.seq != 0L && payload.target != "none") {
+                        recentSpeakSeqs.addLast(key)
                         while (recentSpeakSeqs.size > 64) recentSpeakSeqs.removeFirst()
                     }
                 }
@@ -850,7 +868,7 @@ class MuseBridgeService : LifecycleService() {
     }
 
     private fun startPlaybackLoop() {
-        lifecycleScope.launch(Dispatchers.IO) {
+        playbackJob = lifecycleScope.launch(Dispatchers.IO) {
             while (playbackSignal.receiveCatching().isSuccess) {
                 while (!isShuttingDown) {
                     val item = playbackQueue.pollFirst() ?: break
@@ -871,8 +889,20 @@ class MuseBridgeService : LifecycleService() {
                     }
                     val relUrl = item.wavUrl
                     val profile = currentProfile
-                    val fullUrl = if (relUrl != null && profile != null) {
-                        "${profile.baseUrl.trim().trimEnd('/')}$relUrl".toHttpUrlOrNull()
+                    val fullUrl = if (relUrl != null && profile != null &&
+                        relUrl.startsWith("/") && !relUrl.startsWith("//")
+                    ) {
+                        val baseHttpUrl = profile.baseUrl.trim().toHttpUrlOrNull()
+                        val resolved = baseHttpUrl?.resolve(relUrl)
+                        if (baseHttpUrl != null && resolved != null &&
+                            resolved.scheme == baseHttpUrl.scheme &&
+                            resolved.host == baseHttpUrl.host &&
+                            resolved.port == baseHttpUrl.port
+                        ) {
+                            resolved
+                        } else {
+                            null
+                        }
                     } else {
                         null
                     }
@@ -884,6 +914,7 @@ class MuseBridgeService : LifecycleService() {
                         continue
                     }
 
+                    val playbackGen = playbackGeneration
                     val tempFile = File(cacheDir, "utter_${item.seq}_${System.currentTimeMillis()}.wav")
                     try {
                         val wavReq = Request.Builder()
@@ -898,7 +929,10 @@ class MuseBridgeService : LifecycleService() {
                                 tempFile.outputStream().use { output -> input.copyTo(output) }
                             }
                         }
-                        if (tempFile.exists() && tempFile.length() > 0L && !isShuttingDown) {
+                        if (tempFile.exists() && tempFile.length() > 0L && !isShuttingDown &&
+                            playbackGen == playbackGeneration &&
+                            !BridgeEventBus.uiState.value.localMuted
+                        ) {
                             playFileAndWait(tempFile, item.playbackSpeed, item.text, item.seq)
                         }
                     } catch (_: CancellationException) {
@@ -926,9 +960,12 @@ class MuseBridgeService : LifecycleService() {
         text: String = "",
         seq: Long = 0L
     ) {
+        val playbackGen = playbackGeneration
         suspendCancellableCoroutine { cont ->
             lifecycleScope.launch(Dispatchers.Main) {
-                if (isShuttingDown) {
+                if (!cont.isActive || isShuttingDown || playbackGen != playbackGeneration ||
+                    BridgeEventBus.uiState.value.localMuted
+                ) {
                     if (cont.isActive) cont.resume(Unit)
                     return@launch
                 }
@@ -938,6 +975,16 @@ class MuseBridgeService : LifecycleService() {
                 updateNotification()
 
                 fun onPlaybackFinished() {
+                    if (seq > 0L && !isShuttingDown) {
+                        val profile = currentProfile
+                        if (profile != null) {
+                            lifecycleScope.launch(Dispatchers.IO) {
+                                BridgeApiClient.notifyPlaybackFinished(
+                                    profile.baseUrl, profile.token, seq
+                                )
+                            }
+                        }
+                    }
                     // 次の文が待っている間は再生中扱いのままにして隙間を作らない
                     BridgeEventBus.updateState {
                         it.copy(isPlaying = playbackQueue.isNotEmpty())
@@ -998,6 +1045,7 @@ class MuseBridgeService : LifecycleService() {
     }
 
     private fun clearPlaybackAndStop(updateNotif: Boolean = true) {
+        playbackGeneration++
         playbackQueue.clear()
         currentDownloadCall?.cancel()
         currentDownloadCall = null

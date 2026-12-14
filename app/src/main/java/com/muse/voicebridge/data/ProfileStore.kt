@@ -10,6 +10,14 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 private val Context.dataStore by preferencesDataStore(name = "muse_bridge_prefs")
 
@@ -17,6 +25,49 @@ class ProfileStore(private val context: Context) {
 
     private val KEY_PROFILES = stringPreferencesKey("profiles_json")
     private val KEY_ACTIVE_ID = stringPreferencesKey("active_profile_id")
+
+    // トークンは AndroidKeyStore の AES/GCM 鍵で暗号化して保存する。
+    // "enc:v1:" プレフィックス無しは移行前の平文としてそのまま読む（後方互換）。
+    private val keyAlias = "muse_bridge_token_key"
+
+    private fun getOrCreateKey(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getEntry(keyAlias, null) as? KeyStore.SecretKeyEntry)?.secretKey?.let { return it }
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        gen.init(
+            KeyGenParameterSpec.Builder(
+                keyAlias,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+        )
+        return gen.generateKey()
+    }
+
+    private fun encryptToken(plain: String): String {
+        if (plain.isEmpty()) return ""
+        return runCatching {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+            val combined = cipher.iv + cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+            "enc:v1:" + Base64.encodeToString(combined, Base64.NO_WRAP)
+        }.getOrDefault(plain)
+    }
+
+    private fun decryptToken(raw: String): String {
+        if (!raw.startsWith("enc:v1:")) return raw
+        return runCatching {
+            val combined = Base64.decode(raw.removePrefix("enc:v1:"), Base64.NO_WRAP)
+            val iv = combined.copyOfRange(0, 12)
+            val ct = combined.copyOfRange(12, combined.size)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
+            String(cipher.doFinal(ct), Charsets.UTF_8)
+        }.getOrDefault("")
+    }
 
     private fun defaultProfiles(): List<ConnectionProfile> = listOf(
         ConnectionProfile(
@@ -52,7 +103,7 @@ class ProfileStore(private val context: Context) {
                         id = o.getString("id"),
                         name = o.getString("name"),
                         baseUrl = o.getString("baseUrl"),
-                        token = o.optString("token", "")
+                        token = decryptToken(o.optString("token", ""))
                     )
                 }
             }.getOrElse { defaultProfiles() }
@@ -85,7 +136,7 @@ class ProfileStore(private val context: Context) {
                 put("id", p.id)
                 put("name", p.name)
                 put("baseUrl", p.baseUrl)
-                put("token", p.token.trim())
+                put("token", encryptToken(p.token.trim()))
             })
         }
         context.dataStore.edit {

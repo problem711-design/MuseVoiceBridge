@@ -42,6 +42,14 @@ class AvatarLocalWebViewClient(
         return runCatching { intercept(path) }.getOrNull()
     }
 
+    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+        val url = request?.url ?: return true
+        val bridge = bridgeUri ?: return true
+        val sameOrigin = url.scheme == bridge.scheme && url.host == bridge.host &&
+            effectivePort(url) == effectivePort(bridge)
+        return !sameOrigin
+    }
+
     private fun intercept(path: String): WebResourceResponse? {
         if (LocalAvatarFiles.isIndexPath(path)) {
             // 選択中アバターが未ダウンロードなら配信版 index を使う
@@ -64,7 +72,7 @@ class AvatarLocalWebViewClient(
     }
 
     private fun response(mimeType: String, stream: java.io.InputStream): WebResourceResponse =
-        WebResourceResponse(mimeType, null, stream).apply {
+        WebResourceResponse(mimeType, "UTF-8", stream).apply {
             responseHeaders = mapOf(
                 // ローカル素材の更新（再ダウンロード）を即反映させる
                 "Cache-Control" to "no-store",

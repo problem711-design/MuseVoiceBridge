@@ -5,6 +5,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.net.Uri
+import android.webkit.CookieManager
 import android.webkit.WebView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -116,6 +118,8 @@ import androidx.core.content.ContextCompat
 import androidx.navigationevent.NavigationEventInfo
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.muse.voicebridge.api.BridgeApiClient
 import com.muse.voicebridge.bus.BridgeEventBus
 import com.muse.voicebridge.data.AvatarStore
@@ -234,10 +238,18 @@ private fun MainScreen(
     var availableAvatars by remember { mutableStateOf<List<AvatarInfo>>(emptyList()) }
     var downloadedAvatars by remember { mutableStateOf(avatarStore.downloadedIds()) }
     var selectedAvatarId by remember { mutableStateOf(avatarStore.selectedAvatarId) }
+    var approvalRespondingId by remember { mutableStateOf<String?>(null) }
+    var avatarCookieToken by remember { mutableStateOf<String?>(null) }
+    var avatarWebView by remember { mutableStateOf<WebView?>(null) }
     var avatarBusy by remember { mutableStateOf(false) }
-    LaunchedEffect(activeProfile) {
+    LaunchedEffect(activeProfile, uiState.status) {
         val profile = activeProfile ?: return@LaunchedEffect
-        if (profile.baseUrl.isBlank()) return@LaunchedEffect
+        if (profile.token.isBlank() || !BridgeApiClient.isValidBaseUrl(profile.baseUrl)) return@LaunchedEffect
+        if (avatarCookieToken != null && avatarCookieToken != profile.token) {
+            CookieManager.getInstance().removeAllCookies(null)
+            CookieManager.getInstance().flush()
+        }
+        avatarCookieToken = profile.token
         // 接続先が変わった場合に前の接続先の一覧を残さない
         availableAvatars = emptyList()
         BridgeApiClient.fetchAvatars(profile.baseUrl, profile.token).onSuccess { (current, list) ->
@@ -250,6 +262,25 @@ private fun MainScreen(
         }
     }
     LaunchedEffect(showSettingsDialog) { if (!showSettingsDialog) activeProfile = store.getActiveProfile() }
+    // SSE の status:idle を取りこぼしても thinking が張り付かないよう時間で解除する
+    LaunchedEffect(uiState.thinking) {
+        if (uiState.thinking) {
+            kotlinx.coroutines.delay(120_000)
+            BridgeEventBus.updateState { if (it.thinking) it.copy(thinking = false) else it }
+        }
+    }
+    DisposableEffect(context) {
+        val activity = context as? ComponentActivity
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> avatarWebView?.onPause()
+                Lifecycle.Event.ON_RESUME -> avatarWebView?.onResume()
+                else -> Unit
+            }
+        }
+        activity?.lifecycle?.addObserver(observer)
+        onDispose { activity?.lifecycle?.removeObserver(observer) }
+    }
 
     fun sendTalkMessage(textToSend: String) {
         if (textToSend.isBlank() || isSending) return
@@ -410,7 +441,7 @@ private fun MainScreen(
 
             if (showAvatar) {
                 val profile = activeProfile
-                if (profile != null && profile.baseUrl.isNotBlank()) {
+                if (profile != null && profile.token.isNotBlank() && BridgeApiClient.isValidBaseUrl(profile.baseUrl)) {
                     // 取得済み状態も key に含める: ダウンロード完了直後に
                     // WebView を作り直し、ローカル素材再生へ切り替える
                     androidx.compose.runtime.key(
@@ -426,6 +457,7 @@ private fun MainScreen(
                                 .fillMaxHeight(),
                             factory = { ctx ->
                                 WebView(ctx).apply {
+                                    avatarWebView = this
                                     settings.javaScriptEnabled = true
                                     settings.domStorageEnabled = true
                                     settings.mediaPlaybackRequiresUserGesture = false
@@ -441,12 +473,15 @@ private fun MainScreen(
                                     setBackgroundColor(android.graphics.Color.TRANSPARENT)
                                     loadUrl(
                                         profile.baseUrl.trim().trimEnd('/') + "/avatar/?embed=phone" +
-                                            (selectedAvatarId?.let { "&avatar=$it" } ?: ""),
+                                            (selectedAvatarId?.let { "&avatar=${Uri.encode(it)}" } ?: ""),
                                         mapOf("Authorization" to "Bearer ${profile.token}")
                                     )
                                 }
                             },
-                            onRelease = { it.destroy() }
+                            onRelease = {
+                                if (avatarWebView === it) avatarWebView = null
+                                it.destroy()
+                            }
                         )
                     }
                 } else {
@@ -548,29 +583,37 @@ private fun MainScreen(
 
     uiState.pendingApproval?.let { approval ->
         fun respondApproval(decision: String, code: String?, via: String) {
+            if (approvalRespondingId == approval.id) return
+            approvalRespondingId = approval.id
+            speechHelper.stopListening()
             scope.launch {
-                val profile = store.getActiveProfile()
-                val res = BridgeApiClient.respondApproval(
-                    profile.baseUrl, profile.token, approval.id, decision, code, via
-                )
-                val http = res.getOrNull()
-                if (http == 200 || http == 409 || http == 410) {
-                    BridgeEventBus.updateState {
-                        if (it.pendingApproval?.id == approval.id) it.copy(pendingApproval = null) else it
+                try {
+                    val profile = store.getActiveProfile()
+                    val res = BridgeApiClient.respondApproval(
+                        profile.baseUrl, profile.token, approval.id, decision, code, via
+                    )
+                    val http = res.getOrNull()
+                    if (http == 200 || http == 409 || http == 410) {
+                        BridgeEventBus.updateState {
+                            if (it.pendingApproval?.id == approval.id) it.copy(pendingApproval = null) else it
+                        }
+                        approvalRecognized = ""
+                    } else if (approval.expiresAtEpochSec > 0.0 && System.currentTimeMillis() / 1000.0 > approval.expiresAtEpochSec) {
+                        BridgeEventBus.updateState {
+                            if (it.pendingApproval?.id == approval.id) it.copy(pendingApproval = null) else it
+                        }
+                        approvalRecognized = ""
+                    } else {
+                        BridgeEventBus.addLog("system", "承認応答に失敗 (HTTP ${http ?: "-"})")
                     }
-                    approvalRecognized = ""
-                } else if (System.currentTimeMillis() / 1000.0 > approval.expiresAtEpochSec) {
-                    BridgeEventBus.updateState {
-                        if (it.pendingApproval?.id == approval.id) it.copy(pendingApproval = null) else it
-                    }
-                    approvalRecognized = ""
-                } else {
-                    BridgeEventBus.addLog("system", "承認応答に失敗 (HTTP ${http ?: "-"})")
+                } finally {
+                    if (approvalRespondingId == approval.id) approvalRespondingId = null
                 }
             }
         }
         // 承認待ちの間だけ声を聞く。相槌だけでは進めない。
         LaunchedEffect(approval.id) {
+            val approvalEffectScope = this
             approvalRecognized = ""
             // 認識器の奪い合いを避けるため、承認中はハンズフリーを止める（再開は手動）
             if (handsFreeState != HandsFreeState.OFF) {
@@ -591,12 +634,18 @@ private fun MainScreen(
                         val normalized = text.replace(" ", "").replace("　", "")
                         val digitMap = mapOf('０' to '0','１' to '1','２' to '2','３' to '3','４' to '4','５' to '5','６' to '6','７' to '7','８' to '8','９' to '9','零' to '0','一' to '1','二' to '2','三' to '3','四' to '4','五' to '5','六' to '6','七' to '7','八' to '8','九' to '9')
                         val digits = normalized.mapNotNull { digitMap[it] ?: it.takeIf { c -> c.isDigit() } }.joinToString("")
+                        val isNegative = listOf(
+                            "承認しない", "承認しません", "承認はしない", "承認はしません",
+                            "しない", "しません", "無理", "ダメ", "だめ",
+                            "キャンセル", "中止", "やめて", "却下"
+                        ).any { normalized.contains(it) }
+                        val hasApproveWord = normalized.contains("承認")
                         when {
-                            listOf("キャンセル", "中止", "やめて").any { normalized.contains(it) } ->
+                            isNegative ->
                                 respondApproval("reject", null, "voice")
-                            approval.level == "L2" && normalized.contains("承認") && digits == approval.code ->
+                            approval.level == "L2" && hasApproveWord && digits == approval.code ->
                                 respondApproval("approve", approval.code, "voice")
-                            approval.level == "L1" && normalized.contains("承認") ->
+                            approval.level == "L1" && hasApproveWord ->
                                 respondApproval("approve", null, "voice")
                             else -> {
                                 BridgeEventBus.addLog("system", "相槌として聞きました。承認は未実行です")
@@ -606,7 +655,7 @@ private fun MainScreen(
                     },
                     onErrorMsg = {
                         if (++listenRetries <= 10) {
-                            scope.launch {
+                            approvalEffectScope.launch {
                                 kotlinx.coroutines.delay(1000)
                                 listenOnce()
                             }

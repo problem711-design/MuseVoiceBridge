@@ -39,7 +39,7 @@ class LocalAvatarFiles(private val root: File) {
     fun resolve(avatarId: String, relPath: String): File? {
         if (!AVATAR_ID_REGEX.matches(avatarId)) return null
         if (relPath.isBlank()) return null
-        if (relPath.split('/').any { it.isEmpty() || it == "." || it == ".." }) return null
+        if (relPath.split('/', '\\').any { it.isEmpty() || it == "." || it == ".." }) return null
         val avatarDir = File(root, avatarId)
         if (!File(avatarDir, "avatar.json").isFile) return null
         val target = File(avatarDir, relPath).canonicalFile

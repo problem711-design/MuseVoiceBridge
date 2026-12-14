@@ -27,6 +27,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
 import com.muse.voicebridge.model.ApprovalRequest
 import kotlinx.coroutines.delay
 import kotlin.math.ceil
@@ -45,6 +46,7 @@ fun ApprovalDialog(
     }
 
     LaunchedEffect(request.id, request.expiresAtEpochSec) {
+        if (request.expiresAtEpochSec <= 0.0) return@LaunchedEffect
         while (true) {
             val remaining = calcRemainingSeconds(request.expiresAtEpochSec)
             remainingSeconds = remaining
@@ -75,7 +77,11 @@ fun ApprovalDialog(
     }
 
     AlertDialog(
-        onDismissRequest = onReject,
+        onDismissRequest = {},
+        properties = DialogProperties(
+            dismissOnClickOutside = false,
+            dismissOnBackPress = false,
+        ),
         title = {
             Row(
                 modifier = Modifier.fillMaxWidth(),
