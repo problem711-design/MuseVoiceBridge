@@ -521,6 +521,28 @@ private fun MainScreen(
                     )
                 }
             }
+
+            // クレジット表記（例: VOICEVOX:ずんだもん）はレイアウト行を
+            // 増やさず、背景上部へ重ねる。目立たせすぎないが、隠す意図に
+            // 見えないよう読める濃さを保つ。
+            val creditText = uiState.availableVoicePresets
+                .firstOrNull { it.id == uiState.currentVoice }?.credit
+            if (!creditText.isNullOrBlank()) {
+                Text(
+                    text = creditText,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Start))
+                        .padding(start = 8.dp, top = 6.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Color.Black.copy(alpha = 0.25f))
+                        .padding(horizontal = 4.dp, vertical = 1.dp),
+                    fontSize = 10.sp,
+                    color = Color.White.copy(alpha = 0.60f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 
@@ -750,20 +772,23 @@ private fun TopHeaderBar(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 // Voiceタイプ（ロールがあれば「女性ボイス（後輩）」表示）
-                Box {
-                    val currentLabel = uiState.availableVoicePresets
-                        .firstOrNull { it.id == uiState.currentVoice }?.displayLabel
-                        ?: uiState.currentVoice
-                    val currentCredit = uiState.availableVoicePresets
-                        .firstOrNull { it.id == uiState.currentVoice }?.credit
+                // クレジットは背景上部へオーバーレイし、チップは短く保つ（右の切替がはみ出さないよう幅を制限）
+                val currentPreset = uiState.availableVoicePresets
+                    .firstOrNull { it.id == uiState.currentVoice }
+                val currentCredit = currentPreset?.credit
+                val currentLabel = currentPreset?.displayLabel ?: uiState.currentVoice
+                val chipLabel = if (currentCredit.isNullOrBlank()) currentLabel
+                    else currentLabel.replace(Regex("\\s*\\([^)]*\\)"), "")
+                Box(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                     FilterChip(
                         selected = true,
                         onClick = { voiceMenuExpanded = true },
                         label = {
                             Text(
-                                if (currentCredit.isNullOrBlank()) "声: $currentLabel"
-                                else "声: $currentLabel / $currentCredit",
-                                fontSize = 12.sp
+                                "声: $chipLabel",
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     )
@@ -773,7 +798,7 @@ private fun TopHeaderBar(
                     ) {
                         uiState.availableVoicePresets.forEach { preset ->
                             DropdownMenuItem(
-                                text = { Text(preset.displayLabel) },
+                                text = { Text(if (preset.credit.isNullOrBlank()) preset.displayLabel else "${preset.displayLabel} / ${preset.credit}") },
                                 onClick = {
                                     voiceMenuExpanded = false
                                     onSelectVoice(preset.id)
