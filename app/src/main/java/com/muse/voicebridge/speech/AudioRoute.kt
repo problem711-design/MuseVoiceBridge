@@ -15,8 +15,9 @@ object AudioRoute {
             val audioManager = context.applicationContext
                 .getSystemService(Context.AUDIO_SERVICE) as? AudioManager
                 ?: return DEFAULT_GUARD_MS
+            // A2DPはBluetooth外部スピーカーにも一致するため安全側に倒し、耳元確定のSCOのみ短縮する
             @Suppress("DEPRECATION")
-            val bluetoothDirect = audioManager.isBluetoothA2dpOn || audioManager.isBluetoothScoOn
+            val bluetoothDirect = audioManager.isBluetoothScoOn
             if (bluetoothDirect) return DIRECT_EAR_GUARD_MS
             val devices = try {
                 audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
@@ -28,7 +29,6 @@ object AudioRoute {
                     AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
                     AudioDeviceInfo.TYPE_WIRED_HEADSET,
                     AudioDeviceInfo.TYPE_USB_HEADSET,
-                    AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
                     AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> true
                     else -> when {
                         Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&

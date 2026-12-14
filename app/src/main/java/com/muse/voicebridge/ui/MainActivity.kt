@@ -1136,6 +1136,10 @@ private fun ChatLogItem(log: LogMessage, compact: Boolean = false, bubbleAlpha: 
 @Composable
 private fun HangarBackground(modifier: Modifier = Modifier) {
     Spacer(modifier = modifier.drawWithCache {
+        // size=0時にradialGradient(radius=0)で例外になるため何も描かずに抜ける
+        if (size.width <= 0f || size.height <= 0f) {
+            return@drawWithCache onDrawBehind { }
+        }
         val w = size.width
         val h = size.height
         val horizon = h * 0.82f

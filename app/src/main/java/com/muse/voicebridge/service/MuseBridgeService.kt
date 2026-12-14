@@ -649,12 +649,15 @@ class MuseBridgeService : LifecycleService() {
         }
     }
 
-    /** 字幕ホールドとPC宛て推定再生の両方を切り下げる（ブリッジ側停止時）。 */
+    /** 字幕ホールドはechoGuardMsで、PC宛て推定再生はPCスピーカー再生のため1500ms固定で切り下げる（ブリッジ側停止時）。 */
     private fun capSpeechHoldsToEchoGuard() {
         synchronized(speechGateLock) {
-            val cap = System.currentTimeMillis() + AudioRoute.echoGuardMs(this)
+            val now = System.currentTimeMillis()
+            val cap = now + AudioRoute.echoGuardMs(this)
+            // PC側ホールドはスマホのイヤホン有無に依存しないため安全側の1500ms固定とする
+            val remoteCap = now + ECHO_GUARD_MS
             if (subtitleHoldUntilMs > cap) subtitleHoldUntilMs = cap
-            if (remoteSpeechUntilMs > cap) remoteSpeechUntilMs = cap
+            if (remoteSpeechUntilMs > remoteCap) remoteSpeechUntilMs = remoteCap
             refreshSpeechGateLocked()
         }
     }
@@ -843,9 +846,10 @@ class MuseBridgeService : LifecycleService() {
                 // PC宛てはスマホ側 isPlaying が立たないため推定再生時間で保持する。
                 when {
                     payload.target == "pc" -> {
+                        // PCスピーカーから再生されるためスマホ側イヤホン有無にかかわらず1500ms固定とし自己拾いを防ぐ
                         val until = System.currentTimeMillis() +
                             estimateSpeechMs(payload.text, payload.playbackSpeed) +
-                            AudioRoute.echoGuardMs(this)
+                            ECHO_GUARD_MS
                         holdRemoteSpeechGate(until)
                     }
                     payload.target == "phone" &&
