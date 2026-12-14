@@ -754,10 +754,18 @@ private fun TopHeaderBar(
                     val currentLabel = uiState.availableVoicePresets
                         .firstOrNull { it.id == uiState.currentVoice }?.displayLabel
                         ?: uiState.currentVoice
+                    val currentCredit = uiState.availableVoicePresets
+                        .firstOrNull { it.id == uiState.currentVoice }?.credit
                     FilterChip(
                         selected = true,
                         onClick = { voiceMenuExpanded = true },
-                        label = { Text("声: $currentLabel", fontSize = 12.sp) }
+                        label = {
+                            Text(
+                                if (currentCredit.isNullOrBlank()) "声: $currentLabel"
+                                else "声: $currentLabel / $currentCredit",
+                                fontSize = 12.sp
+                            )
+                        }
                     )
                     DropdownMenu(
                         expanded = voiceMenuExpanded,

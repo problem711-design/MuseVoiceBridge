@@ -165,7 +165,8 @@ object BridgeApiClient {
             else -> listOf("role_name", "role_label")
                 .firstNotNullOfOrNull { k -> o.optString(k, "").takeIf { it.isNotBlank() } }
         }
-        return VoicePreset(id = id, label = o.optString("label", id), role = role)
+        return VoicePreset(id = id, label = o.optString("label", id), role = role,
+            credit = o.optString("credit", "").takeIf { it.isNotBlank() })
     }
 
     suspend fun setVoice(baseUrl: String, token: String, presetId: String): Result<Boolean> =

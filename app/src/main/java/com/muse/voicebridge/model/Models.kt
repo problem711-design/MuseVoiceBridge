@@ -36,7 +36,9 @@ data class VoicePreset(
     val id: String,
     val label: String,
     /** ロール（キャラ）名。ブリッジが送らない旧形式では null。 */
-    val role: String? = null
+    val role: String? = null,
+    /** VOICEVOX等のクレジット表記（選択中は表示する）。 */
+    val credit: String? = null
 ) {
     /** role があれば「女性ボイス（後輩）」形式、無ければ従来の label のみ。 */
     val displayLabel: String
