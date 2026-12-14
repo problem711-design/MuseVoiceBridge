@@ -242,16 +242,25 @@ private fun MainScreen(
     var avatarCookieToken by remember { mutableStateOf<String?>(null) }
     var avatarWebView by remember { mutableStateOf<WebView?>(null) }
     var avatarBusy by remember { mutableStateOf(false) }
+    var lastAvatarProfileId by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(activeProfile, uiState.status) {
         val profile = activeProfile ?: return@LaunchedEffect
         if (profile.token.isBlank() || !BridgeApiClient.isValidBaseUrl(profile.baseUrl)) return@LaunchedEffect
+        // 接続先が変わった場合に前の接続先の一覧を残さない（切断だけでは消さない）
+        if (lastAvatarProfileId != profile.id) {
+            val isFirstProfile = lastAvatarProfileId == null
+            lastAvatarProfileId = profile.id
+            if (!isFirstProfile) {
+                availableAvatars = emptyList()
+                selectedAvatarId = null
+            }
+        }
+        if (uiState.status != ConnectionStatus.CONNECTED) return@LaunchedEffect
         if (avatarCookieToken != null && avatarCookieToken != profile.token) {
             CookieManager.getInstance().removeAllCookies(null)
             CookieManager.getInstance().flush()
         }
         avatarCookieToken = profile.token
-        // 接続先が変わった場合に前の接続先の一覧を残さない
-        availableAvatars = emptyList()
         BridgeApiClient.fetchAvatars(profile.baseUrl, profile.token).onSuccess { (current, list) ->
             availableAvatars = list
             if (selectedAvatarId == null) {
@@ -659,6 +668,13 @@ private fun MainScreen(
                                 kotlinx.coroutines.delay(1000)
                                 listenOnce()
                             }
+                        }
+                    },
+                    onNoSpeech = {
+                        // 無音タイムアウトはエラー上限とは分離し、承認が有効な間だけ再開する
+                        approvalEffectScope.launch {
+                            kotlinx.coroutines.delay(1000)
+                            listenOnce()
                         }
                     }
                 )

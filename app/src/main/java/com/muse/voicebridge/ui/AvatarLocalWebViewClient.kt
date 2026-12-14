@@ -71,8 +71,12 @@ class AvatarLocalWebViewClient(
         )
     }
 
-    private fun response(mimeType: String, stream: java.io.InputStream): WebResourceResponse =
-        WebResourceResponse(mimeType, "UTF-8", stream).apply {
+    private fun response(mimeType: String, stream: java.io.InputStream): WebResourceResponse {
+        val isText = mimeType.startsWith("text/") ||
+            mimeType.contains("json") ||
+            mimeType.contains("javascript") ||
+            mimeType.contains("xml")
+        return WebResourceResponse(mimeType, if (isText) "UTF-8" else null, stream).apply {
             responseHeaders = mapOf(
                 // ローカル素材の更新（再ダウンロード）を即反映させる
                 "Cache-Control" to "no-store",

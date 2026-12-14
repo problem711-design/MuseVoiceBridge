@@ -144,7 +144,8 @@ class HandsFreeController(
         gateJob = null
         _state.value = HandsFreeState.OFF
         _volumeLevel.value = 0f
-        stopHelperSafely()
+        stopHelperSafely(lastAttemptGeneration)
+        lastAttemptGeneration = null
     }
 
     private suspend fun runLoop() {
@@ -290,6 +291,8 @@ class HandsFreeController(
             suspendCancellableCoroutine { cont ->
                 val completed = AtomicBoolean(false)
                 val latestPartial = java.util.concurrent.atomic.AtomicReference("")
+                val expectedGeneration =
+                    java.util.concurrent.atomic.AtomicReference<Long?>(null)
 
                 fun finish(outcome: ListenOutcome): Boolean {
                     if (!completed.compareAndSet(false, true)) return false
@@ -306,7 +309,7 @@ class HandsFreeController(
                         currentAttemptId++
                     }
                     _volumeLevel.value = 0f
-                    stopHelperSafely()
+                    stopHelperSafely(expectedGeneration.get())
                 }
 
                 if (!isSessionActive || isBusy() || isSpeechGateActive()) {
@@ -318,7 +321,7 @@ class HandsFreeController(
                 // 部分結果は破棄扱い（InterruptedByPlayback）にして自動送信しない。
                 interruptAttempt = {
                     if (currentAttemptId == attemptId) {
-                        stopHelperSafely()
+                        stopHelperSafely(expectedGeneration.get())
                         finish(
                             ListenOutcome.InterruptedByPlayback(latestPartial.get())
                         )
@@ -326,7 +329,7 @@ class HandsFreeController(
                 }
                 // 登録直前にゲートが閉じていた場合の競合を塞ぐ
                 if (isSpeechGateActive() || isBusy()) {
-                    stopHelperSafely()
+                    stopHelperSafely(expectedGeneration.get())
                     finish(ListenOutcome.InterruptedByPlayback(""))
                     return@suspendCancellableCoroutine
                 }
@@ -337,7 +340,7 @@ class HandsFreeController(
                         delay(BUSY_INTERRUPT_POLL_MS)
                         if (completed.get() || !isSessionActive || currentAttemptId != attemptId) break
                         if (isBusy() || isSpeechGateActive()) {
-                            stopHelperSafely()
+                            stopHelperSafely(expectedGeneration.get())
                             if (finish(
                                     ListenOutcome.InterruptedByPlayback(latestPartial.get())
                                 )
@@ -346,6 +349,7 @@ class HandsFreeController(
                     }
                 }
 
+                val generationBeforeStart = helper.currentSessionGeneration()
                 helper.startListening(
                     onPartialResult = { partial ->
                         if (isSessionActive && currentAttemptId == attemptId) {
@@ -373,6 +377,11 @@ class HandsFreeController(
                         }
                     },
                 )
+                val generationAfterStart = helper.currentSessionGeneration()
+                if (generationAfterStart != generationBeforeStart) {
+                    expectedGeneration.set(generationAfterStart)
+                    lastAttemptGeneration = generationAfterStart
+                }
             }
         }
     }
@@ -383,8 +392,11 @@ class HandsFreeController(
             (now - sessionStartMs >= MAX_SESSION_TIMEOUT_MS)
     }
 
-    private fun stopHelperSafely() {
-        val generation = helper.currentSessionGeneration()
+    @Volatile
+    private var lastAttemptGeneration: Long? = null
+
+    private fun stopHelperSafely(expectedGeneration: Long?) {
+        val generation = expectedGeneration ?: return
         if (Looper.myLooper() == Looper.getMainLooper()) {
             helper.stopListeningIfGeneration(generation)
         } else {

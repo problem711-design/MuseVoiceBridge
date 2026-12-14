@@ -220,7 +220,9 @@ class MuseBridgeService : LifecycleService() {
                 }
                 updateNotification()
                 // ミュート状態の申告を即時通知する（heartbeat は先頭で即送信される）
-                currentProfile?.let { startHeartbeatLoop(it) }
+                if (BridgeEventBus.uiState.value.status == ConnectionStatus.CONNECTED) {
+                    currentProfile?.let { startHeartbeatLoop(it) }
+                }
             }
             ACTION_SHUTDOWN -> shutdownService()
         }
@@ -306,6 +308,7 @@ class MuseBridgeService : LifecycleService() {
     @Synchronized
     private fun reconnectNow() {
         if (isShuttingDown) return
+        wakeLock?.let { if (it.isHeld) it.release() }
         authFailed = false
         val generation = ++connectionGeneration
         connectionJob?.cancel()
