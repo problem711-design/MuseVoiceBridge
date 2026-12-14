@@ -27,6 +27,19 @@ class HandsFreeController(
     private var onUtterance: (String) -> Unit = {},
     private var isBusy: () -> Boolean = { false },
     private var onError: (String) -> Unit = {},
+    /** 直近に再生した自分の発話テキスト（自己拾い類似判定用）。 */
+    private var recentSpokenTexts: () -> List<String> = { emptyList() },
+    /** 最後に再生が終わった時刻（再生直後の聞き取り抑制用）。未再生なら0。 */
+    private var lastPlaybackEndedAtMs: () -> Long = { 0L },
+    /** 自己拾いとして認識結果を破棄したときの通知（ログ表示用）。 */
+    private var onEchoDiscarded: (String) -> Unit = {},
+    /**
+     * 発話ゲート（Muse思考中・発話中・残響ガード中は true）。
+     * true になった瞬間に認識セッション自体を即停止する（バージインなし）。
+     * isBusy ポーリング（150ms）だけでは、発話開始〜検知の間に
+     * 認識セッションが自分の声を掴んでしまう経路が残るための対策。
+     */
+    private val speechGate: StateFlow<Boolean>? = null,
 ) {
     private val _state = MutableStateFlow(HandsFreeState.OFF)
     val state: StateFlow<HandsFreeState> = _state.asStateFlow()
@@ -36,6 +49,11 @@ class HandsFreeController(
 
     private var loopJob: Job? = null
     private var watchdogJob: Job? = null
+    private var gateJob: Job? = null
+
+    /** 現在の聞き取り試行を即中断するコールバック（awaitSpeechResult が登録）。 */
+    @Volatile
+    private var interruptAttempt: (() -> Unit)? = null
 
     @Volatile
     private var isSessionActive = false
@@ -49,9 +67,20 @@ class HandsFreeController(
     @Volatile
     private var lastSpeechMs = 0L
 
+    // 自己拾いとして直近に破棄した認識結果（正規化済み）とその時刻。
+    // 破棄直後に同じ文がもう一度来たら、先輩が言い直したとみなして通す逃げ道。
+    @Volatile
+    private var lastDiscardedEchoNormalized = ""
+
+    @Volatile
+    private var lastDiscardedEchoAtMs = 0L
+
     private sealed interface ListenOutcome {
         data class Final(val text: String) : ListenOutcome
         data class Error(val message: String) : ListenOutcome
+
+        /** 聞き取り中に再生（busy）が始まったため中断した。[partialText] は途中までの認識結果。 */
+        data class InterruptedByPlayback(val partialText: String) : ListenOutcome
     }
 
     fun start(
@@ -85,6 +114,18 @@ class HandsFreeController(
             }
         }
 
+        // 発話ゲートが閉じた瞬間に認識セッションを止める（イベント駆動）。
+        // 再開は runLoop 側が「ゲート開放＋残響ガード後」に行う。
+        gateJob = speechGate?.let { gate ->
+            scope.launch {
+                gate.collect { active ->
+                    if (active && isSessionActive) {
+                        interruptAttempt?.invoke()
+                    }
+                }
+            }
+        }
+
         loopJob = scope.launch {
             runLoop()
         }
@@ -93,10 +134,13 @@ class HandsFreeController(
     fun stop() {
         isSessionActive = false
         currentAttemptId++
+        interruptAttempt = null
         loopJob?.cancel()
         loopJob = null
         watchdogJob?.cancel()
         watchdogJob = null
+        gateJob?.cancel()
+        gateJob = null
         _state.value = HandsFreeState.OFF
         _volumeLevel.value = 0f
         stopHelperSafely()
@@ -111,7 +155,9 @@ class HandsFreeController(
                 break
             }
 
-            if (isBusy()) {
+            // 発話ゲートは isBusy に含まれる前提にしない。ゲートだけが
+            // 閉じている状態で聞き取りに入ると即時 Final("") のスピンになる。
+            if (isBusy() || isSpeechGateActive() || isWithinEchoGuardWindow()) {
                 waitWhileBusyAndEchoGuard()
                 continue
             }
@@ -127,6 +173,26 @@ class HandsFreeController(
                         continue
                     }
 
+                    // 聞き取りの途中で再生が始まっていた／再生直後の残響なら捨てる。
+                    // 中断監視との競合で最終結果が先に届いた場合の最後の砦。
+                    if (isBusy() || isSpeechGateActive() || isWithinEchoGuardWindow()) {
+                        discardAsEcho(trimmed)
+                        waitWhileBusyAndEchoGuard()
+                        continue
+                    }
+
+                    // 直近の自分の発話と高い類似なら自己拾いとして捨てる。
+                    // ただし破棄直後の同一文の言い直しは通す。
+                    if (EchoGuard.isSelfEcho(trimmed, recentSpokenTexts()) &&
+                        !isRepeatOfJustDiscardedEcho(trimmed)
+                    ) {
+                        discardAsEcho(trimmed)
+                        // 残響の尾を拾い直さないよう短く待ってから聞き取り再開
+                        _state.value = HandsFreeState.ECHO_GUARD
+                        delay(ECHO_DISCARD_GUARD_MS)
+                        continue
+                    }
+
                     lastSpeechMs = System.currentTimeMillis()
 
                     if (!isSessionActive || _state.value == HandsFreeState.OFF) {
@@ -136,6 +202,15 @@ class HandsFreeController(
                     _state.value = HandsFreeState.WAITING_REPLY
                     onUtterance(trimmed)
 
+                    waitWhileBusyAndEchoGuard()
+                }
+
+                is ListenOutcome.InterruptedByPlayback -> {
+                    consecutiveErrors = 0
+                    val partial = outcome.partialText.trim()
+                    if (partial.length > MIN_VALID_LENGTH) {
+                        discardAsEcho(partial)
+                    }
                     waitWhileBusyAndEchoGuard()
                 }
 
@@ -153,16 +228,54 @@ class HandsFreeController(
         }
     }
 
+    /**
+     * busy（思考中・再生中・再生キューあり・承認待ち）または発話ゲートが
+     * 終わるまで待ち、その後さらに残響ガード時間だけ聞き取り開始を遅らせる。
+     * ガード中に次の文の再生が始まったら（文の合間の隙間対策）待ち直す。
+     * busyでもゲート中でも再生直後でもない場合は待たない
+     * （自動送信オフ時の入力待ち等）。
+     * ゲートをここでも見ることで、呼び出し側の isBusy がゲートを含んで
+     * いなくてもスピンループにならないことを保証する。
+     */
     private suspend fun waitWhileBusyAndEchoGuard() {
-        _state.value = HandsFreeState.WAITING_REPLY
-        do {
-            delay(BUSY_POLL_INTERVAL_MS)
-        } while (isSessionActive && isBusy())
+        var guardUntilMs = 0L
+        while (isSessionActive) {
+            if (isBusy() || isSpeechGateActive()) {
+                _state.value = HandsFreeState.WAITING_REPLY
+                delay(BUSY_POLL_INTERVAL_MS)
+                // busyが終わった時点から数え直す
+                guardUntilMs = System.currentTimeMillis() + ECHO_GUARD_DELAY_MS
+                continue
+            }
+            val deadlineMs = maxOf(guardUntilMs, lastPlaybackEndedAtMs() + ECHO_GUARD_DELAY_MS)
+            val remainingMs = deadlineMs - System.currentTimeMillis()
+            if (remainingMs <= 0L) return
+            _state.value = HandsFreeState.ECHO_GUARD
+            // ガード中にbusyへ戻ったら上の待ちに戻るため、刻んで待つ
+            delay(minOf(remainingMs, BUSY_POLL_INTERVAL_MS))
+        }
+    }
 
-        if (!isSessionActive) return
+    /** 発話ゲートが閉じているか（未接続なら常に開いている扱い）。 */
+    private fun isSpeechGateActive(): Boolean = speechGate?.value == true
 
-        _state.value = HandsFreeState.ECHO_GUARD
-        delay(ECHO_GUARD_DELAY_MS)
+    /** 再生終了から残響ガード時間以内か。 */
+    private fun isWithinEchoGuardWindow(nowMs: Long = System.currentTimeMillis()): Boolean {
+        val endedAt = lastPlaybackEndedAtMs()
+        return endedAt > 0L && nowMs - endedAt < ECHO_GUARD_DELAY_MS
+    }
+
+    private fun discardAsEcho(text: String) {
+        lastDiscardedEchoNormalized = EchoGuard.normalize(text)
+        lastDiscardedEchoAtMs = System.currentTimeMillis()
+        onEchoDiscarded(text)
+    }
+
+    /** 破棄直後に同じ文が来た＝先輩の言い直しとみなすか。 */
+    private fun isRepeatOfJustDiscardedEcho(text: String): Boolean {
+        if (lastDiscardedEchoNormalized.isEmpty()) return false
+        if (System.currentTimeMillis() - lastDiscardedEchoAtMs > ECHO_REPEAT_ALLOW_MS) return false
+        return EchoGuard.normalize(text) == lastDiscardedEchoNormalized
     }
 
     private suspend fun awaitSpeechResult(): ListenOutcome {
@@ -170,8 +283,19 @@ class HandsFreeController(
         return withContext(Dispatchers.Main.immediate) {
             suspendCancellableCoroutine { cont ->
                 val completed = AtomicBoolean(false)
+                val latestPartial = java.util.concurrent.atomic.AtomicReference("")
+
+                fun finish(outcome: ListenOutcome): Boolean {
+                    if (!completed.compareAndSet(false, true)) return false
+                    interruptAttempt = null
+                    _volumeLevel.value = 0f
+                    cont.resume(outcome)
+                    return true
+                }
 
                 cont.invokeOnCancellation {
+                    completed.set(true)
+                    interruptAttempt = null
                     if (currentAttemptId == attemptId) {
                         currentAttemptId++
                     }
@@ -179,16 +303,47 @@ class HandsFreeController(
                     stopHelperSafely()
                 }
 
-                if (!isSessionActive || isBusy()) {
-                    if (completed.compareAndSet(false, true)) {
-                        cont.resume(ListenOutcome.Final(""))
-                    }
+                if (!isSessionActive || isBusy() || isSpeechGateActive()) {
+                    finish(ListenOutcome.Final(""))
                     return@suspendCancellableCoroutine
+                }
+
+                // 発話ゲートが閉じた瞬間に認識セッション自体を止める。
+                // 部分結果は破棄扱い（InterruptedByPlayback）にして自動送信しない。
+                interruptAttempt = {
+                    if (currentAttemptId == attemptId) {
+                        stopHelperSafely()
+                        finish(
+                            ListenOutcome.InterruptedByPlayback(latestPartial.get())
+                        )
+                    }
+                }
+                // 登録直前にゲートが閉じていた場合の競合を塞ぐ
+                if (isSpeechGateActive() || isBusy()) {
+                    stopHelperSafely()
+                    finish(ListenOutcome.InterruptedByPlayback(""))
+                    return@suspendCancellableCoroutine
+                }
+
+                // 二重防御: ポーリングでも busy 化を監視して中断する。
+                scope.launch {
+                    while (!completed.get() && isSessionActive && currentAttemptId == attemptId) {
+                        delay(BUSY_INTERRUPT_POLL_MS)
+                        if (completed.get() || !isSessionActive || currentAttemptId != attemptId) break
+                        if (isBusy() || isSpeechGateActive()) {
+                            stopHelperSafely()
+                            if (finish(
+                                    ListenOutcome.InterruptedByPlayback(latestPartial.get())
+                                )
+                            ) break
+                        }
+                    }
                 }
 
                 helper.startListening(
                     onPartialResult = { partial ->
                         if (isSessionActive && currentAttemptId == attemptId) {
+                            if (partial.isNotBlank()) latestPartial.set(partial)
                             _volumeLevel.value = if (partial.isBlank()) {
                                 0f
                             } else {
@@ -197,15 +352,13 @@ class HandsFreeController(
                         }
                     },
                     onFinalResult = { finalText ->
-                        if (isSessionActive && currentAttemptId == attemptId && completed.compareAndSet(false, true)) {
-                            _volumeLevel.value = 0f
-                            cont.resume(ListenOutcome.Final(finalText))
+                        if (isSessionActive && currentAttemptId == attemptId) {
+                            finish(ListenOutcome.Final(finalText))
                         }
                     },
                     onErrorMsg = { errorMsg ->
-                        if (isSessionActive && currentAttemptId == attemptId && completed.compareAndSet(false, true)) {
-                            _volumeLevel.value = 0f
-                            cont.resume(ListenOutcome.Error(errorMsg))
+                        if (isSessionActive && currentAttemptId == attemptId) {
+                            finish(ListenOutcome.Error(errorMsg))
                         }
                     },
                 )
@@ -232,7 +385,22 @@ class HandsFreeController(
     private companion object {
         const val MIN_VALID_LENGTH = 2
         const val BUSY_POLL_INTERVAL_MS = 300L
-        const val ECHO_GUARD_DELAY_MS = 800L
+
+        /** 聞き取り中にbusy化を検知する間隔。短いほど自己拾いしにくい。 */
+        const val BUSY_INTERRUPT_POLL_MS = 150L
+
+        /**
+         * busy終了／再生終了から聞き取り再開までの残響ガード。
+         * 旧800msでは再生直後の残響や次文の頭を拾うことがあったため延長。
+         */
+        const val ECHO_GUARD_DELAY_MS = 1500L
+
+        /** 類似判定で破棄した後の再開待ち（残響の尾対策）。 */
+        const val ECHO_DISCARD_GUARD_MS = 1000L
+
+        /** 破棄直後に同一文が来たら言い直しとして通す猶予。 */
+        const val ECHO_REPEAT_ALLOW_MS = 15_000L
+
         const val ERROR_RETRY_DELAY_MS = 1000L
         const val MAX_CONSECUTIVE_ERRORS = 5
         const val NO_SPEECH_TIMEOUT_MS = 3L * 60L * 1000L

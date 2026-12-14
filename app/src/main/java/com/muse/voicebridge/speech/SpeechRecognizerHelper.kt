@@ -13,6 +13,13 @@ class SpeechRecognizerHelper(private val context: Context) {
 
     private var speechRecognizer: SpeechRecognizer? = null
     @Volatile private var cancelled = false
+
+    /**
+     * 認識セッションの世代。cancelled フラグだけだと、停止→再開後に
+     * 旧セッションの遅延結果が届いたとき cancelled=false に戻っていて
+     * 旧コールバックへ流れてしまうため、世代でも弾く。
+     */
+    @Volatile private var sessionGeneration = 0L
     private val _isListening = MutableStateFlow(false)
     val isListening = _isListening.asStateFlow()
 
@@ -28,24 +35,28 @@ class SpeechRecognizerHelper(private val context: Context) {
 
         stopAndDestroy()
         cancelled = false
+        val session = ++sessionGeneration
+        fun isStale() = cancelled || session != sessionGeneration
 
         val sr = SpeechRecognizer.createSpeechRecognizer(context)
         speechRecognizer = sr
 
         sr.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
-                _isListening.value = true
+                if (!isStale()) _isListening.value = true
             }
 
             override fun onBeginningOfSpeech() {}
             override fun onRmsChanged(rmsdB: Float) {}
             override fun onBufferReceived(buffer: ByteArray?) {}
             override fun onEndOfSpeech() {
-                _isListening.value = false
+                if (!isStale()) _isListening.value = false
             }
 
             override fun onError(error: Int) {
+                if (isStale()) return
                 _isListening.value = false
+                // 発話ゲート等でキャンセル済みのセッションのエラーは通知しない
                 val message = when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH -> "音声が聞き取れませんでした"
                     SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "音声入力がタイムアウトしました"
@@ -58,8 +69,9 @@ class SpeechRecognizerHelper(private val context: Context) {
             }
 
             override fun onResults(results: Bundle?) {
+                // キャンセル済み／旧セッションの結果で自動送信されないよう破棄する
+                if (isStale()) return
                 _isListening.value = false
-                if (cancelled) return
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val text = matches?.firstOrNull()
                 // 空結果でも必ずコールバックする（待ち側のハング防止）
@@ -67,6 +79,7 @@ class SpeechRecognizerHelper(private val context: Context) {
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
+                if (isStale()) return
                 val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val text = matches?.firstOrNull()
                 if (!text.isNullOrBlank()) {
@@ -86,14 +99,17 @@ class SpeechRecognizerHelper(private val context: Context) {
         runCatching {
             sr.startListening(intent)
         }.onFailure {
-            _isListening.value = false
-            onErrorMsg("音声認識の起動に失敗しました: ${it.message}")
+            if (!isStale()) {
+                _isListening.value = false
+                onErrorMsg("音声認識の起動に失敗しました: ${it.message}")
+            }
         }
     }
 
     fun stopListening() {
         // 停止後に届いた認識結果で自動送信されないよう、結果を破棄する
         cancelled = true
+        sessionGeneration++
         _isListening.value = false
         runCatching { speechRecognizer?.cancel() }
     }
@@ -103,6 +119,8 @@ class SpeechRecognizerHelper(private val context: Context) {
     }
 
     private fun stopAndDestroy() {
+        cancelled = true
+        sessionGeneration++
         _isListening.value = false
         runCatching {
             speechRecognizer?.destroy()

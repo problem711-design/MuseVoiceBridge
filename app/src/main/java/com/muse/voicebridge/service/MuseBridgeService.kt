@@ -30,7 +30,6 @@ import com.muse.voicebridge.model.BridgeEvent
 import com.muse.voicebridge.model.ConnectionProfile
 import com.muse.voicebridge.model.ConnectionStatus
 import com.muse.voicebridge.model.SpeakPayload
-import com.muse.voicebridge.model.VoicePreset
 import com.muse.voicebridge.ui.MainActivity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -65,6 +64,19 @@ class MuseBridgeService : LifecycleService() {
         const val NOTIF_ID = 1001
         const val MAX_PLAYBACK_QUEUE = 12
         const val FALLBACK_SPEAK_TTL_SEC = 60.0
+
+        /** 再生終了・停止から聞き取り再開までの残響ガード。 */
+        const val ECHO_GUARD_MS = 1500L
+
+        /** 字幕到着からspeak到着まで聞き取りを止めておく上限（TTS合成待ち）。 */
+        const val SUBTITLE_HOLD_MS = 60_000L
+
+        /**
+         * 期限が切れていても thinking・再生中だけでゲートが閉じている場合の
+         * 再評価間隔。状態が refreshSpeechGate を伴わずに変わったとき
+         * （送信失敗で thinking だけ落ちる等）にゲートが張り付かないための保険。
+         */
+        const val GATE_RECHECK_MS = 5_000L
 
         const val ACTION_START = "com.muse.voicebridge.START"
         const val ACTION_RECONNECT = "com.muse.voicebridge.RECONNECT"
@@ -101,6 +113,27 @@ class MuseBridgeService : LifecycleService() {
     private var isShuttingDown = false
     private val playbackQueue = ConcurrentLinkedDeque<SpeakPayload>()
     private val playbackSignal = Channel<Unit>(Channel.CONFLATED)
+
+    // ---- 発話ゲート（Muse発話中はマイク聞き取りを完全停止する） ----
+    // thinking/isPlaying/queuedCount だけでは拾ってしまう経路を塞ぐための期限群:
+    // - subtitleHold: 字幕到着〜TTS合成〜speak到着までの間（音声ミラー等の
+    //   自発発話は thinking が立たないため、ここが最初の防御になる）
+    // - remoteSpeech: PC宛て再生中（スマホは再生しないので isPlaying が立たず、
+    //   PCスピーカーの音をスマホマイクが拾いうる）。文字数から再生時間を推定
+    // - echoGuard: スマホ再生終了・停止直後の残響
+    @Volatile private var subtitleHoldUntilMs = 0L
+    @Volatile private var remoteSpeechUntilMs = 0L
+    @Volatile private var echoGuardUntilMs = 0L
+    private var speechGateJob: Job? = null
+
+    /**
+     * 発話ゲート期限群と speechGateJob の排他用ロック。
+     * refreshSpeechGate は SSE 受信スレッド（OkHttp）・再生ループ（IO）・
+     * メインスレッド・タイマーから並行に呼ばれるため、期限の読み書きと
+     * タイマーの cancel/差し替えをこのロック下で直列化する。
+     * ロック内で呼ぶのは StateFlow 更新と launch のみで、ブロッキングしない。
+     */
+    private val speechGateLock = Any()
 
     private val timeFmt = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.JAPAN)
 
@@ -168,7 +201,17 @@ class MuseBridgeService : LifecycleService() {
             ACTION_TOGGLE_MUTE -> {
                 val muted = !BridgeEventBus.uiState.value.localMuted
                 BridgeEventBus.updateState { it.copy(localMuted = muted) }
-                if (muted) clearPlaybackAndStop()
+                if (muted) {
+                    clearPlaybackAndStop()
+                    // スマホ宛て／出力なしなら音は出ないので字幕ホールドを残さない
+                    // （PC宛て再生はミュートしても鳴るため保持する）
+                    val route = BridgeEventBus.uiState.value.routeTarget
+                    if (route == "phone" || route == "none") {
+                        capSubtitleHoldToEchoGuard()
+                    } else {
+                        refreshSpeechGate()
+                    }
+                }
                 updateNotification()
             }
             ACTION_SHUTDOWN -> shutdownService()
@@ -183,6 +226,7 @@ class MuseBridgeService : LifecycleService() {
 
     override fun onDestroy() {
         isShuttingDown = true
+        clearSpeechGate()
         runCatching { connectivityManager.unregisterNetworkCallback(networkCallback) }
         connectionJob?.cancel()
         heartbeatJob?.cancel()
@@ -215,6 +259,7 @@ class MuseBridgeService : LifecycleService() {
     private fun shutdownService() {
         if (isShuttingDown) return
         isShuttingDown = true
+        clearSpeechGate()
         connectionJob?.cancel()
         heartbeatJob?.cancel()
         currentEventSource?.cancel()
@@ -402,7 +447,15 @@ class MuseBridgeService : LifecycleService() {
                 }
 
                 override fun onClosed(eventSource: EventSource) {
-                    heartbeatJob?.cancel()
+                    if (generation == connectionGeneration) {
+                        heartbeatJob?.cancel()
+                        // 切断したら thinking と字幕ホールドを残さない
+                        // （idle が来ないまま最長60秒聞き取り再開できないのを防ぐ）。
+                        // スマホ再生中なら isPlaying、PC再生中なら推定再生期限で
+                        // ゲートは閉じ続ける。
+                        BridgeEventBus.updateState { it.copy(thinking = false) }
+                        capSubtitleHoldToEchoGuard()
+                    }
                     if (cont.isActive) cont.resume(Unit)
                 }
 
@@ -419,6 +472,9 @@ class MuseBridgeService : LifecycleService() {
                         else -> t?.message ?: "接続切断 (HTTP ${code ?: "-"})"
                     }
                     BridgeEventBus.updateState { it.copy(statusDetail = msg, thinking = false) }
+                    // 切断時は字幕ホールド（最長60秒）を残響ガードまで切り下げる。
+                    // PC宛て推定再生期限は、PC側で鳴り続けている可能性があるため保持する。
+                    capSubtitleHoldToEchoGuard()
                     BridgeEventBus.addLog("system", "接続障害: $msg")
                     updateNotification()
                     if (cont.isActive) cont.resume(Unit)
@@ -441,10 +497,16 @@ class MuseBridgeService : LifecycleService() {
         heartbeatJob = lifecycleScope.launch(Dispatchers.IO) {
             while (isActive && !isShuttingDown) {
                 runCatching {
+                    // 自立モードの「ミュート中・再生中は発火しない」判定用に申告する
+                    val stNow = BridgeEventBus.uiState.value
+                    val hbBody = JSONObject().apply {
+                        put("muted", stNow.localMuted)
+                        put("playing", stNow.isPlaying || stNow.queuedCount > 0)
+                    }
                     val req = Request.Builder()
                         .url(hbUrl)
                         .header("Authorization", "Bearer ${profile.token}")
-                        .post("{}".toRequestBody("application/json".toMediaType()))
+                        .post(hbBody.toString().toRequestBody("application/json".toMediaType()))
                         .build()
                     apiClient.newCall(req).execute().use { resp ->
                         if (resp.isSuccessful) {
@@ -456,7 +518,10 @@ class MuseBridgeService : LifecycleService() {
                                     lastHeartbeatTimeText = hbTime,
                                     routeTarget = json?.optString("target", st.routeTarget) ?: st.routeTarget,
                                     phoneOnline = json?.optBoolean("phone_online", st.phoneOnline) ?: st.phoneOnline,
-                                    pcOnline = json?.optBoolean("pc_online", st.pcOnline) ?: st.pcOnline
+                                    pcOnline = json?.optBoolean("pc_online", st.pcOnline) ?: st.pcOnline,
+                                    jiritsu = json?.optJSONObject("jiritsu")
+                                        ?.let { BridgeApiClient.parseJiritsu(it, st.jiritsu) }
+                                        ?: st.jiritsu
                                 )
                             }
                         }
@@ -468,17 +533,173 @@ class MuseBridgeService : LifecycleService() {
         }
     }
 
+    /**
+     * 発話ゲートの再評価。thinking・再生中・再生キュー・各期限のいずれかが
+     * 生きていればゲートを閉じ（聞き取り停止）、期限が残っていれば
+     * その時刻に再評価するタイマーを仕掛ける。
+     */
+    private fun refreshSpeechGate() {
+        synchronized(speechGateLock) { refreshSpeechGateLocked() }
+    }
+
+    /** [speechGateLock] 保持下でのみ呼ぶこと。 */
+    private fun refreshSpeechGateLocked() {
+        val now = System.currentTimeMillis()
+        val st = BridgeEventBus.uiState.value
+        val deadline = maxOf(subtitleHoldUntilMs, remoteSpeechUntilMs, echoGuardUntilMs)
+        val active = st.thinking || st.isPlaying || st.queuedCount > 0 ||
+            playbackQueue.isNotEmpty() || now < deadline
+        BridgeEventBus.setSpeechGate(active)
+        speechGateJob?.cancel()
+        speechGateJob = null
+        if (active && !isShuttingDown) {
+            // 期限が残っていれば期限時刻に、thinking・再生中だけで閉じている
+            // 場合は定期再評価する（状態変化が refresh を伴わない経路でも
+            // ゲートが張り付かないように）。
+            val delayMs = if (deadline > now) deadline - now + 50L else GATE_RECHECK_MS
+            speechGateJob = lifecycleScope.launch {
+                delay(delayMs)
+                refreshSpeechGate()
+            }
+        }
+    }
+
+    private fun holdSubtitleGate(durationMs: Long) {
+        synchronized(speechGateLock) {
+            val until = System.currentTimeMillis() + durationMs
+            if (until > subtitleHoldUntilMs) subtitleHoldUntilMs = until
+            refreshSpeechGateLocked()
+        }
+    }
+
+    /**
+     * PC宛て推定再生の期限を延長する。speak 到着で字幕ホールドの
+     * 役目（speak 到着待ち）は終わるため、字幕ホールドが推定再生期限
+     * より長ければそちらまで切り下げる（idle が来ない場合に PC 経路で
+     * 60秒張り付かないように）。
+     */
+    private fun holdRemoteSpeechGate(untilMs: Long) {
+        synchronized(speechGateLock) {
+            if (untilMs > remoteSpeechUntilMs) remoteSpeechUntilMs = untilMs
+            if (subtitleHoldUntilMs > untilMs) subtitleHoldUntilMs = untilMs
+            refreshSpeechGateLocked()
+        }
+    }
+
+    /**
+     * 字幕ホールドを「今＋残響ガード」まで切り下げる。
+     * idle が来ない／切断／ミュート／再生終了で、60秒ホールドが
+     * そのまま残って聞き取り再開を塞がないようにする。
+     */
+    private fun capSubtitleHoldToEchoGuard() {
+        synchronized(speechGateLock) {
+            val cap = System.currentTimeMillis() + ECHO_GUARD_MS
+            if (subtitleHoldUntilMs > cap) subtitleHoldUntilMs = cap
+            refreshSpeechGateLocked()
+        }
+    }
+
+    /** 字幕ホールドとPC宛て推定再生の両方を切り下げる（ブリッジ側停止時）。 */
+    private fun capSpeechHoldsToEchoGuard() {
+        synchronized(speechGateLock) {
+            val cap = System.currentTimeMillis() + ECHO_GUARD_MS
+            if (subtitleHoldUntilMs > cap) subtitleHoldUntilMs = cap
+            if (remoteSpeechUntilMs > cap) remoteSpeechUntilMs = cap
+            refreshSpeechGateLocked()
+        }
+    }
+
+    /**
+     * 再生終了・停止を記録し、残響ガードの間ゲートを閉じ続ける。
+     * キューが空なら字幕ホールドも切り下げる（idle 頼みにしない）。
+     * 次の文が待っている間は、その文のために張られたホールドを残す。
+     * thinking 中でも切り下げてよい: ゲートは thinking 自体で閉じ続け、
+     * speaking／字幕／speak 到着でホールドは張り直される。
+     */
+    private fun onPlaybackEnded() {
+        synchronized(speechGateLock) {
+            BridgeEventBus.recordPlaybackEnded()
+            val cap = System.currentTimeMillis() + ECHO_GUARD_MS
+            echoGuardUntilMs = cap
+            if (playbackQueue.isEmpty() && subtitleHoldUntilMs > cap) {
+                subtitleHoldUntilMs = cap
+            }
+            refreshSpeechGateLocked()
+        }
+    }
+
+    private fun clearSpeechGate() {
+        synchronized(speechGateLock) {
+            subtitleHoldUntilMs = 0L
+            remoteSpeechUntilMs = 0L
+            echoGuardUntilMs = 0L
+            speechGateJob?.cancel()
+            speechGateJob = null
+            BridgeEventBus.setSpeechGate(false)
+        }
+    }
+
+    /**
+     * 現在の出力先で実際に音が出るか。出力なし、またはスマホ宛てで
+     * ローカルミュート中は鳴らないのでゲートを張らない。
+     * 出力先不明（"-"）は鳴るものとして扱う（安全側）。
+     */
+    private fun isAudibleRoute(): Boolean {
+        val st = BridgeEventBus.uiState.value
+        return st.routeTarget != "none" &&
+            !(st.routeTarget == "phone" && st.localMuted)
+    }
+
+    /** 文字数からの再生時間推定（PC宛て再生のゲート保持用）。 */
+    private fun estimateSpeechMs(text: String, playbackSpeed: Float): Long {
+        // NaN のまま計算すると推定0msになりゲートが即開放されてしまうため、
+        // 異常値は等倍として扱う（呼び出し側でも正規化済みだが二重防御）。
+        val speed = if (playbackSpeed.isFinite()) {
+            playbackSpeed.coerceIn(0.5f, 2.0f)
+        } else {
+            1f
+        }
+        val sec = (text.length / 5.5 / speed + 1.5).coerceIn(1.5, 90.0)
+        return (sec * 1000).toLong()
+    }
+
     private fun handleSseEvent(type: String, raw: String) {
         val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
         when (type) {
             "status" -> {
                 val state = obj.optString("state", "idle")
                 BridgeEventBus.updateState { it.copy(thinking = (state == "thinking")) }
+                when (state) {
+                    // 思考中・合成中はゲートを閉じる（自立発話の thinking もここ）。
+                    // 音が出ない出力先（ミュート中のスマホ宛て等）では張らない。
+                    "thinking", "speaking" ->
+                        if (isAudibleRoute()) {
+                            holdSubtitleGate(SUBTITLE_HOLD_MS)
+                        } else {
+                            refreshSpeechGate()
+                        }
+                    // 音声が来ないまま終わった場合に字幕ホールドを残さない。
+                    // 再生中・PC宛て推定再生中はそちらの期限で閉じ続ける。
+                    "idle" -> capSubtitleHoldToEchoGuard()
+                    else -> refreshSpeechGate()
+                }
                 BridgeEventBus.emitEvent(BridgeEvent.Status(state))
             }
             "subtitle" -> {
                 val text = obj.optString("text", "")
                 val role = obj.optString("role", "muse")
+                // 自己拾い判定用に自分の発話テキストを保持（ミュート時は音が出ないので除く）
+                if (role != "user" && role != "system" &&
+                    !BridgeEventBus.uiState.value.localMuted
+                ) {
+                    BridgeEventBus.recordSpokenText(text)
+                }
+                // 発話開始の合図として即ゲートを閉じる。音声ミラー等の自発発話は
+                // thinking が立たず、字幕→TTS合成→speak到着の間が無防備だった。
+                // 音が出ない場合（出力先ミュート／スマホ宛てでローカルミュート）は閉じない。
+                if (role == "muse" && isAudibleRoute()) {
+                    holdSubtitleGate(SUBTITLE_HOLD_MS)
+                }
                 BridgeEventBus.updateState { it.copy(lastSubtitle = text) }
                 BridgeEventBus.addLog(role, text)
                 BridgeEventBus.emitEvent(BridgeEvent.Subtitle(role, text))
@@ -502,9 +723,7 @@ class MuseBridgeService : LifecycleService() {
                 val arr = obj.optJSONArray("presets")
                 val presets = if (arr != null) {
                     (0 until arr.length()).mapNotNull { i ->
-                        val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                        val id = o.optString("id", "").takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                        VoicePreset(id, o.optString("label", id))
+                        arr.optJSONObject(i)?.let { BridgeApiClient.parseVoicePreset(it) }
                     }
                 } else emptyList()
 
@@ -516,7 +735,21 @@ class MuseBridgeService : LifecycleService() {
                 }
                 BridgeEventBus.emitEvent(BridgeEvent.VoiceChanged(cur, presets))
             }
-            "stop" -> clearPlaybackAndStop()
+            "jiritsu_changed" -> {
+                // 部分JSONでも欠けた項目は現状態を維持する
+                BridgeEventBus.updateState {
+                    it.copy(jiritsu = BridgeApiClient.parseJiritsu(obj, it.jiritsu))
+                }
+                BridgeEventBus.emitEvent(
+                    BridgeEvent.JiritsuChanged(BridgeEventBus.uiState.value.jiritsu)
+                )
+            }
+            "stop" -> {
+                // ブリッジ側停止はPC再生も止まるため、推定再生の期限も切り下げる
+                capSpeechHoldsToEchoGuard()
+                clearPlaybackAndStop()
+                refreshSpeechGate()
+            }
             "speak" -> {
                 val nowSec = System.currentTimeMillis() / 1000.0
                 val rawExpires = if (obj.has("expires_at") && !obj.isNull("expires_at")) {
@@ -546,8 +779,27 @@ class MuseBridgeService : LifecycleService() {
                     }
                 }
                 BridgeEventBus.updateState { it.copy(lastSubtitle = payload.text) }
+                // 自己拾い判定用。PC再生でも近くのスマホが拾いうるため target は問わない。
+                // スマホ宛てでミュート中だけは音が出ないので記録しない。
+                if (!(payload.target == "phone" && BridgeEventBus.uiState.value.localMuted)) {
+                    BridgeEventBus.recordSpokenText(payload.text)
+                }
                 // ログ表示はsubtitleイベント側で行う。speakでも追加すると二重表示になる。
                 BridgeEventBus.emitEvent(BridgeEvent.Speak(payload))
+
+                // 発話ゲート: 再生開始を待たず speak 到着時点で閉じる。
+                // PC宛てはスマホ側 isPlaying が立たないため推定再生時間で保持する。
+                when {
+                    payload.target == "pc" -> {
+                        val until = System.currentTimeMillis() +
+                            estimateSpeechMs(payload.text, payload.playbackSpeed) +
+                            ECHO_GUARD_MS
+                        holdRemoteSpeechGate(until)
+                    }
+                    payload.target == "phone" &&
+                        !BridgeEventBus.uiState.value.localMuted ->
+                        holdSubtitleGate(SUBTITLE_HOLD_MS)
+                }
 
                 if (payload.target == "phone" && !BridgeEventBus.uiState.value.localMuted && !isShuttingDown) {
                     enqueueSpeak(payload)
@@ -593,6 +845,7 @@ class MuseBridgeService : LifecycleService() {
         }
         playbackQueue.addLast(payload)
         BridgeEventBus.updateState { it.copy(queuedCount = playbackQueue.size) }
+        refreshSpeechGate()
         playbackSignal.trySend(Unit)
     }
 
@@ -601,12 +854,35 @@ class MuseBridgeService : LifecycleService() {
             while (playbackSignal.receiveCatching().isSuccess) {
                 while (!isShuttingDown) {
                     val item = playbackQueue.pollFirst() ?: break
-                    BridgeEventBus.updateState { it.copy(queuedCount = playbackQueue.size) }
+                    // ダウンロード中も「再生中」扱いにする。文の合間で isPlaying と
+                    // queuedCount が同時に0になる隙間があると、ハンズフリーが
+                    // 聞き取りを再開して次の文を拾ってしまうため。
+                    BridgeEventBus.updateState {
+                        it.copy(queuedCount = playbackQueue.size, isPlaying = true)
+                    }
+                    refreshSpeechGate()
                     val nowSec = System.currentTimeMillis() / 1000.0
-                    if (nowSec > item.expiresAtEpochSec) continue
-                    val relUrl = item.wavUrl ?: continue
-                    val profile = currentProfile ?: continue
-                    val fullUrl = "${profile.baseUrl.trim().trimEnd('/')}$relUrl".toHttpUrlOrNull() ?: continue
+                    if (nowSec > item.expiresAtEpochSec) {
+                        if (playbackQueue.isEmpty()) {
+                            BridgeEventBus.updateState { it.copy(isPlaying = false) }
+                            onPlaybackEnded()
+                        }
+                        continue
+                    }
+                    val relUrl = item.wavUrl
+                    val profile = currentProfile
+                    val fullUrl = if (relUrl != null && profile != null) {
+                        "${profile.baseUrl.trim().trimEnd('/')}$relUrl".toHttpUrlOrNull()
+                    } else {
+                        null
+                    }
+                    if (relUrl == null || profile == null || fullUrl == null) {
+                        if (playbackQueue.isEmpty()) {
+                            BridgeEventBus.updateState { it.copy(isPlaying = false) }
+                            onPlaybackEnded()
+                        }
+                        continue
+                    }
 
                     val tempFile = File(cacheDir, "utter_${item.seq}_${System.currentTimeMillis()}.wav")
                     try {
@@ -622,8 +898,9 @@ class MuseBridgeService : LifecycleService() {
                                 tempFile.outputStream().use { output -> input.copyTo(output) }
                             }
                         }
-                        if (!tempFile.exists() || tempFile.length() == 0L || isShuttingDown) continue
-                        playFileAndWait(tempFile, item.playbackSpeed)
+                        if (tempFile.exists() && tempFile.length() > 0L && !isShuttingDown) {
+                            playFileAndWait(tempFile, item.playbackSpeed, item.text)
+                        }
                     } catch (_: CancellationException) {
                         return@launch
                     } catch (_: Exception) {
@@ -632,12 +909,18 @@ class MuseBridgeService : LifecycleService() {
                         currentDownloadCall = null
                         tempFile.delete()
                     }
+                    // キューが空なら再生終了として記録（残響ガードの起点）。
+                    // 次の文がある場合は isPlaying=true のまま隙間を作らない。
+                    if (playbackQueue.isEmpty()) {
+                        BridgeEventBus.updateState { it.copy(isPlaying = false) }
+                        onPlaybackEnded()
+                    }
                 }
             }
         }
     }
 
-    private suspend fun playFileAndWait(file: File, playbackSpeed: Float = 1f) {
+    private suspend fun playFileAndWait(file: File, playbackSpeed: Float = 1f, text: String = "") {
         suspendCancellableCoroutine { cont ->
             lifecycleScope.launch(Dispatchers.Main) {
                 if (isShuttingDown) {
@@ -645,22 +928,33 @@ class MuseBridgeService : LifecycleService() {
                     return@launch
                 }
                 BridgeEventBus.updateState { it.copy(isPlaying = true) }
+                // 実際に鳴り始めた文として記録（自己拾い類似判定の窓をここから数える）
+                BridgeEventBus.recordSpokenText(text)
                 updateNotification()
+
+                fun onPlaybackFinished() {
+                    // 次の文が待っている間は再生中扱いのままにして隙間を作らない
+                    BridgeEventBus.updateState {
+                        it.copy(isPlaying = playbackQueue.isNotEmpty())
+                    }
+                    onPlaybackEnded()
+                    // 終了時点から類似判定の窓を数え直す
+                    BridgeEventBus.recordSpokenText(text)
+                    if (!isShuttingDown) updateNotification()
+                }
 
                 val listener = object : Player.Listener {
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         if (playbackState == Player.STATE_ENDED || playbackState == Player.STATE_IDLE) {
                             player.removeListener(this)
-                            BridgeEventBus.updateState { it.copy(isPlaying = false) }
-                            if (!isShuttingDown) updateNotification()
+                            onPlaybackFinished()
                             if (cont.isActive) cont.resume(Unit)
                         }
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
                         player.removeListener(this)
-                        BridgeEventBus.updateState { it.copy(isPlaying = false) }
-                        if (!isShuttingDown) updateNotification()
+                        onPlaybackFinished()
                         if (cont.isActive) cont.resume(Unit)
                     }
                 }
@@ -675,6 +969,7 @@ class MuseBridgeService : LifecycleService() {
                         player.removeListener(listener)
                         player.stop()
                         BridgeEventBus.updateState { it.copy(isPlaying = false) }
+                        onPlaybackEnded()
                         if (!isShuttingDown) updateNotification()
                     }
                 }
@@ -692,6 +987,8 @@ class MuseBridgeService : LifecycleService() {
                 player.clearMediaItems()
             }
             BridgeEventBus.updateState { it.copy(isPlaying = false, queuedCount = 0) }
+            // 停止直後の残響を拾わないよう再生終了として記録
+            onPlaybackEnded()
             if (updateNotif && !isShuttingDown) {
                 updateNotification()
             }

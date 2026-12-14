@@ -34,7 +34,25 @@ data class ChannelInfo(
 
 data class VoicePreset(
     val id: String,
-    val label: String
+    val label: String,
+    /** ロール（キャラ）名。ブリッジが送らない旧形式では null。 */
+    val role: String? = null
+) {
+    /** role があれば「女性ボイス（後輩）」形式、無ければ従来の label のみ。 */
+    val displayLabel: String
+        get() {
+            val r = role?.trim().orEmpty()
+            return if (r.isEmpty() || label.contains(r)) label else "$label（$r）"
+        }
+}
+
+/** 自立モード（沈黙時にMuseが自分から話す）のブリッジ側状態。 */
+data class JiritsuInfo(
+    val enabled: Boolean = false,
+    val intervalMin: Int = 10,
+    val firesLastHour: Int = 0,
+    val hourlyCap: Int = 6,
+    val nextDueInSec: Int? = null
 )
 
 data class ApprovalRequest(
@@ -67,6 +85,7 @@ sealed class BridgeEvent {
         val current: String,
         val presets: List<VoicePreset> = emptyList()
     ) : BridgeEvent()
+    data class JiritsuChanged(val info: JiritsuInfo) : BridgeEvent()
     data class ChannelsUpdated(
         val defaultChannel: String,
         val channels: List<ChannelInfo>
@@ -99,6 +118,7 @@ data class ServiceUiState(
     val queuedCount: Int = 0,
     val phoneOnline: Boolean = false,
     val pcOnline: Boolean = false,
+    val jiritsu: JiritsuInfo = JiritsuInfo(),
     val logs: List<LogMessage> = emptyList(),
     val pendingApproval: ApprovalRequest? = null
 )

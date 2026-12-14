@@ -12,7 +12,13 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -47,10 +53,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
-import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -81,17 +85,26 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Outline
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -204,21 +217,23 @@ private fun MainScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val uiState by BridgeEventBus.uiState.collectAsState()
-    val isListening by speechHelper.isListening.collectAsState()
 
     var showSettingsDialog by rememberSaveable { mutableStateOf(false) }
     var showExitDialog by rememberSaveable { mutableStateOf(false) }
     var autoSendSpeech by rememberSaveable { mutableStateOf(true) }
     var inputText by rememberSaveable { mutableStateOf("") }
     var isSending by remember { mutableStateOf(false) }
-    var showAvatar by rememberSaveable { mutableStateOf(false) }
+    // アバター表示・自動送信は基本オン前提（切替は設定画面側）
+    var showAvatar by rememberSaveable { mutableStateOf(true) }
+    // 会話ログ: 通常は限界まで透過、タップ/入力フォーカスでハッキリ表示
+    var logClear by remember { mutableStateOf(false) }
+    var inputFocused by remember { mutableStateOf(false) }
     var approvalRecognized by remember { mutableStateOf("") }
     var activeProfile by remember { mutableStateOf<ConnectionProfile?>(null) }
     val avatarStore = remember { AvatarStore(context) }
     var availableAvatars by remember { mutableStateOf<List<AvatarInfo>>(emptyList()) }
     var downloadedAvatars by remember { mutableStateOf(avatarStore.downloadedIds()) }
     var selectedAvatarId by remember { mutableStateOf(avatarStore.selectedAvatarId) }
-    var avatarMenuExpanded by remember { mutableStateOf(false) }
     var avatarBusy by remember { mutableStateOf(false) }
     LaunchedEffect(activeProfile) {
         val profile = activeProfile ?: return@LaunchedEffect
@@ -235,8 +250,6 @@ private fun MainScreen(
         }
     }
     LaunchedEffect(showSettingsDialog) { if (!showSettingsDialog) activeProfile = store.getActiveProfile() }
-
-    val uiStateLatest by rememberUpdatedState(uiState)
 
     fun sendTalkMessage(textToSend: String) {
         if (textToSend.isBlank() || isSending) return
@@ -266,44 +279,31 @@ private fun MainScreen(
         HandsFreeController(
             helper = speechHelper,
             scope = scope,
-            onUtterance = { text -> sendTalkMessage(text) },
-            isBusy = {
-                val st = uiStateLatest
-                st.thinking || st.isPlaying || st.queuedCount > 0 || st.pendingApproval != null
+            onUtterance = { text ->
+                if (autoSendSpeech) sendTalkMessage(text) else inputText = text
             },
-            onError = { err -> BridgeEventBus.addLog("system", "ハンズフリー停止: $err") }
+            isBusy = {
+                // Composeの再描画を待たず最新状態を直読みする（遅れると再生開始を
+                // 見逃して自分の声を拾うため）。発話ゲート（字幕到着〜再生終了＋
+                // 残響ガード、PC宛て再生含む）も busy 扱いにする。
+                val st = BridgeEventBus.uiState.value
+                st.thinking || st.isPlaying || st.queuedCount > 0 ||
+                    st.pendingApproval != null || BridgeEventBus.speechGate.value
+            },
+            speechGate = BridgeEventBus.speechGate,
+            onError = { err -> BridgeEventBus.addLog("system", "ハンズフリー停止: $err") },
+            recentSpokenTexts = { BridgeEventBus.recentSpokenTexts() },
+            lastPlaybackEndedAtMs = { BridgeEventBus.lastPlaybackEndedAtMs() },
+            onEchoDiscarded = { text ->
+                BridgeEventBus.addLog(
+                    "system",
+                    "自己拾い防止のため破棄: 「${text.take(40)}」"
+                )
+            }
         )
     }
     val handsFreeState by handsFree.state.collectAsState()
     DisposableEffect(Unit) { onDispose { handsFree.stop() } }
-
-    fun startSpeechCapture() {
-        onServiceAction(MuseBridgeService.ACTION_STOP_PLAYBACK)
-        speechHelper.startListening(
-            onPartialResult = { partial ->
-                inputText = partial
-            },
-            onFinalResult = { finalResult ->
-                inputText = finalResult
-                if (autoSendSpeech && finalResult.isNotBlank()) {
-                    sendTalkMessage(finalResult)
-                }
-            },
-            onErrorMsg = { err ->
-                BridgeEventBus.addLog("system", "音声認識: $err")
-            }
-        )
-    }
-
-    val audioPermLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { isGranted ->
-        if (isGranted) {
-            startSpeechCapture()
-        } else {
-            Toast.makeText(context, "マイクの使用許可が必要です", Toast.LENGTH_SHORT).show()
-        }
-    }
 
     val handsFreePermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -315,6 +315,42 @@ private fun MainScreen(
         }
     }
 
+    fun selectAvatar(avatar: AvatarInfo) {
+        val previousAvatarId = selectedAvatarId
+        selectedAvatarId = avatar.id
+        avatarStore.selectedAvatarId = avatar.id
+        scope.launch {
+            val profile = store.getActiveProfile()
+            val res = BridgeApiClient.setAvatar(profile.baseUrl, profile.token, avatar.id)
+            if (!res.getOrDefault(false)) {
+                // ブリッジ側と食い違ったままにしない
+                if (selectedAvatarId == avatar.id) {
+                    selectedAvatarId = previousAvatarId
+                    avatarStore.selectedAvatarId = previousAvatarId
+                }
+                BridgeEventBus.addLog("system", "アバター切替をブリッジへ通知できませんでした")
+            }
+        }
+    }
+
+    fun downloadSelectedAvatar() {
+        val selected = availableAvatars.firstOrNull { it.id == selectedAvatarId } ?: return
+        if (selected.id in downloadedAvatars || avatarBusy) return
+        avatarBusy = true
+        scope.launch {
+            val profile = store.getActiveProfile()
+            val res = avatarStore.downloadAvatar(profile.baseUrl, profile.token, selected)
+            avatarBusy = false
+            res.onSuccess { count ->
+                downloadedAvatars = avatarStore.downloadedIds()
+                selectedAvatarId = avatarStore.selectedAvatarId ?: selectedAvatarId
+                BridgeEventBus.addLog("system", "アバター「${selected.label}」を追加しました（${count}ファイル）")
+            }.onFailure { err ->
+                BridgeEventBus.addLog("system", "アバター取得失敗: ${err.message}")
+            }
+        }
+    }
+
     val backState = rememberNavigationEventState(currentInfo = NavigationEventInfo.None)
     NavigationBackHandler(
         state = backState,
@@ -322,15 +358,29 @@ private fun MainScreen(
         onBackCompleted = { showExitDialog = true }
     )
 
+    LaunchedEffect(logClear, inputFocused) {
+        if (logClear && !inputFocused) {
+            kotlinx.coroutines.delay(6000)
+            logClear = false
+        }
+    }
+
     Column(modifier = Modifier.fillMaxSize()) {
-        // Top Header
+        // Top Header: 接続ステータス / ミュート / ハンズフリー / Voiceタイプ
+        // (+ 設定画面への入口だけ残す。他は全て設定画面へ格納)
         TopHeaderBar(
             uiState = uiState,
-            autoSendSpeech = autoSendSpeech,
-            onToggleAutoSend = { autoSendSpeech = it },
+            handsFreeState = handsFreeState,
+            onToggleHandsFree = { on ->
+                if (on) {
+                    if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
+                        == PackageManager.PERMISSION_GRANTED
+                    ) handsFree.start() else handsFreePermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                } else {
+                    handsFree.stop()
+                }
+            },
             onToggleMute = { onServiceAction(MuseBridgeService.ACTION_TOGGLE_MUTE) },
-            onStopPlayback = { onServiceAction(MuseBridgeService.ACTION_STOP_PLAYBACK) },
-            onReconnect = { onServiceAction(MuseBridgeService.ACTION_RECONNECT) },
             onSelectVoice = { presetId ->
                 scope.launch {
                     val profile = store.getActiveProfile()
@@ -343,123 +393,8 @@ private fun MainScreen(
                     }
                 }
             },
-            onOpenSettings = { showSettingsDialog = true },
-            onRequestExit = { showExitDialog = true }
+            onOpenSettings = { showSettingsDialog = true }
         )
-
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("アバター", fontSize = 12.sp)
-                Spacer(modifier = Modifier.width(4.dp))
-                Switch(checked = showAvatar, onCheckedChange = { showAvatar = it })
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("ハンズフリー", fontSize = 12.sp)
-                Spacer(modifier = Modifier.width(4.dp))
-                Switch(
-                    checked = handsFreeState != HandsFreeState.OFF,
-                    onCheckedChange = { on ->
-                        if (on) {
-                            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
-                                == PackageManager.PERMISSION_GRANTED
-                            ) handsFree.start() else handsFreePermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                        } else {
-                            handsFree.stop()
-                        }
-                    }
-                )
-            }
-            Text(
-                text = when (handsFreeState) {
-                    HandsFreeState.OFF -> ""
-                    HandsFreeState.LISTENING -> "聞き取り中"
-                    HandsFreeState.WAITING_REPLY -> "返答待ち"
-                    HandsFreeState.ECHO_GUARD -> "残響待ち"
-                },
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-
-        if (availableAvatars.isNotEmpty()) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text("アバター選択", fontSize = 12.sp)
-                Box {
-                    val selected = availableAvatars.firstOrNull { it.id == selectedAvatarId }
-                    TextButton(onClick = { avatarMenuExpanded = true }, enabled = !avatarBusy) {
-                        Text(
-                            (selected?.label ?: "未選択") +
-                                if (selected != null && selected.id in downloadedAvatars) "（取得済み）" else ""
-                        )
-                    }
-                    DropdownMenu(expanded = avatarMenuExpanded, onDismissRequest = { avatarMenuExpanded = false }) {
-                        availableAvatars.forEach { avatar ->
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        avatar.label +
-                                            (if (avatar.id in downloadedAvatars) "（取得済み）" else "（未取得）") +
-                                            " / モーション${avatar.motions.size}種"
-                                    )
-                                },
-                                onClick = {
-                                    avatarMenuExpanded = false
-                                    val previousAvatarId = selectedAvatarId
-                                    selectedAvatarId = avatar.id
-                                    avatarStore.selectedAvatarId = avatar.id
-                                    scope.launch {
-                                        val profile = store.getActiveProfile()
-                                        val res = BridgeApiClient.setAvatar(
-                                            profile.baseUrl, profile.token, avatar.id
-                                        )
-                                        if (!res.getOrDefault(false)) {
-                                            // ブリッジ側と食い違ったままにしない
-                                            if (selectedAvatarId == avatar.id) {
-                                                selectedAvatarId = previousAvatarId
-                                                avatarStore.selectedAvatarId = previousAvatarId
-                                            }
-                                            BridgeEventBus.addLog(
-                                                "system", "アバター切替をブリッジへ通知できませんでした"
-                                            )
-                                        }
-                                    }
-                                }
-                            )
-                        }
-                    }
-                }
-                val selected = availableAvatars.firstOrNull { it.id == selectedAvatarId }
-                if (selected != null && selected.id !in downloadedAvatars) {
-                    OutlinedButton(
-                        enabled = !avatarBusy,
-                        onClick = {
-                            avatarBusy = true
-                            scope.launch {
-                                val profile = store.getActiveProfile()
-                                val res = avatarStore.downloadAvatar(profile.baseUrl, profile.token, selected)
-                                avatarBusy = false
-                                res.onSuccess { count ->
-                                    downloadedAvatars = avatarStore.downloadedIds()
-                                    selectedAvatarId = avatarStore.selectedAvatarId ?: selectedAvatarId
-                                    BridgeEventBus.addLog("system", "アバター「${selected.label}」を追加しました（${count}ファイル）")
-                                }.onFailure { err ->
-                                    BridgeEventBus.addLog("system", "アバター取得失敗: ${err.message}")
-                                }
-                            }
-                        }
-                    ) { Text(if (avatarBusy) "取得中…" else "ダウンロード") }
-                }
-            }
-        }
-
 
         // Stage: avatar + conversation log share one area (no hard boundary).
         // Avatar occupies the left, the log overlays the right as a
@@ -509,9 +444,25 @@ private fun MainScreen(
                 }
             }
 
-            // Conversation log: right-side translucent panel, smaller font.
-            // Scrollable by touch to look back through history; auto-follow
-            // pauses while the user is scrolled up (see ChatLogView).
+            // Conversation log: right-side panel, as transparent as it can
+            // be while still readable, so it does not fight the avatar.
+            // Tap toggles a clear (near-opaque) view; focusing the input
+            // also clears it. Reverts after 6s or on re-tap.
+            // ime/navigation insets pad ONLY this panel: the avatar behind
+            // it never resizes for the keyboard.
+            val logEffectiveClear = logClear || inputFocused
+            val panelAlpha by animateFloatAsState(
+                targetValue = if (logEffectiveClear) 0.55f else 0.20f,
+                animationSpec = tween(250), label = "logPanelAlpha"
+            )
+            val logContentAlpha by animateFloatAsState(
+                targetValue = if (logEffectiveClear) 1f else 0.55f,
+                animationSpec = tween(250), label = "logContentAlpha"
+            )
+            val bubbleAlpha by animateFloatAsState(
+                targetValue = if (logEffectiveClear) 0.92f else 0.55f,
+                animationSpec = tween(250), label = "logBubbleAlpha"
+            )
             Box(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
@@ -522,42 +473,39 @@ private fun MainScreen(
                             if (showAvatar) WindowInsetsSides.End else WindowInsetsSides.Horizontal
                         )
                     )
+                    .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
                     .padding(start = 4.dp, end = 8.dp, top = 8.dp, bottom = 8.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(Color(0xB30D141C))
+                    .clip(LogPanelShape)
+                    .background(Color.Black.copy(alpha = panelAlpha))
+                    .border(1.dp, Color.White.copy(alpha = 0.15f), LogPanelShape)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { logClear = !logClear }
                     .padding(horizontal = 8.dp)
             ) {
-                ChatLogView(logs = uiState.logs, compact = showAvatar)
+                Column(modifier = Modifier.fillMaxSize()) {
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        ChatLogView(
+                            logs = uiState.logs,
+                            compact = showAvatar,
+                            bubbleAlpha = bubbleAlpha,
+                            modifier = Modifier.fillMaxSize().alpha(logContentAlpha)
+                        )
+                    }
+                    // 入力欄はログ末尾の小さなブランク吹き出し＋送信ボタン。
+                    // マイクボタンは廃止（ハンズフリートグルで代替）。
+                    LogInputBubble(
+                        inputText = inputText,
+                        onInputTextChange = { inputText = it },
+                        thinking = uiState.thinking,
+                        isSending = isSending,
+                        onFocusChanged = { inputFocused = it },
+                        onSendClick = { sendTalkMessage(inputText) }
+                    )
+                }
             }
         }
-
-        // Bottom Input Area
-        BottomInputBar(
-            inputText = inputText,
-            onInputTextChange = { inputText = it },
-            uiState = uiState,
-            isListening = isListening,
-            isSending = isSending,
-            onSelectChannel = { chId ->
-                BridgeEventBus.updateState { it.copy(selectedChannel = chId) }
-            },
-            onMicClick = {
-                if (isListening) {
-                    speechHelper.stopListening()
-                } else {
-                    if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
-                        == PackageManager.PERMISSION_GRANTED
-                    ) {
-                        startSpeechCapture()
-                    } else {
-                        audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                    }
-                }
-            },
-            onSendClick = {
-                sendTalkMessage(inputText)
-            }
-        )
     }
 
     uiState.pendingApproval?.let { approval ->
@@ -645,6 +593,39 @@ private fun MainScreen(
         SettingsDialog(
             store = store,
             uiState = uiState,
+            autoSendSpeech = autoSendSpeech,
+            onToggleAutoSend = { autoSendSpeech = it },
+            showAvatar = showAvatar,
+            onToggleShowAvatar = { showAvatar = it },
+            availableAvatars = availableAvatars,
+            selectedAvatarId = selectedAvatarId,
+            downloadedAvatars = downloadedAvatars,
+            avatarBusy = avatarBusy,
+            onSelectAvatar = { selectAvatar(it) },
+            onDownloadAvatar = { downloadSelectedAvatar() },
+            onSelectChannel = { chId ->
+                BridgeEventBus.updateState { it.copy(selectedChannel = chId) }
+            },
+            onSetJiritsu = { enabled, intervalMin ->
+                scope.launch {
+                    val profile = store.getActiveProfile()
+                    val res = BridgeApiClient.setJiritsu(
+                        profile.baseUrl, profile.token,
+                        enabled = enabled, intervalMin = intervalMin,
+                        // 応答が部分JSONでも欠けた項目は現状態を維持する
+                        current = BridgeEventBus.uiState.value.jiritsu
+                    )
+                    res.onSuccess { info ->
+                        BridgeEventBus.updateState { it.copy(jiritsu = info) }
+                    }.onFailure { err ->
+                        BridgeEventBus.addLog("system", "自立モード設定失敗: ${err.message}")
+                    }
+                }
+            },
+            onRequestExit = {
+                showSettingsDialog = false
+                showExitDialog = true
+            },
             onDismiss = { showSettingsDialog = false },
             onServiceAction = onServiceAction
         )
@@ -664,14 +645,11 @@ private fun MainScreen(
 @Composable
 private fun TopHeaderBar(
     uiState: ServiceUiState,
-    autoSendSpeech: Boolean,
-    onToggleAutoSend: (Boolean) -> Unit,
+    handsFreeState: HandsFreeState,
+    onToggleHandsFree: (Boolean) -> Unit,
     onToggleMute: () -> Unit,
-    onStopPlayback: () -> Unit,
-    onReconnect: () -> Unit,
     onSelectVoice: (String) -> Unit,
-    onOpenSettings: () -> Unit,
-    onRequestExit: () -> Unit
+    onOpenSettings: () -> Unit
 ) {
     val statusColor = when (uiState.status) {
         ConnectionStatus.CONNECTED -> Color(0xFF2E7D32)
@@ -691,12 +669,11 @@ private fun TopHeaderBar(
                 .windowInsetsPadding(
                     WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
                 )
-                .padding(horizontal = 12.dp, vertical = 8.dp)
+                .padding(horizontal = 12.dp, vertical = 6.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -719,151 +696,83 @@ private fun TopHeaderBar(
                     )
                 }
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = onToggleMute,
-                        colors = IconButtonDefaults.iconButtonColors(
-                            containerColor = if (uiState.localMuted) {
-                                MaterialTheme.colorScheme.errorContainer
-                            } else {
-                                Color.Transparent
-                            },
-                            contentColor = if (uiState.localMuted) {
-                                MaterialTheme.colorScheme.onErrorContainer
-                            } else {
-                                MaterialTheme.colorScheme.onSurface
-                            }
-                        )
-                    ) {
-                        Icon(
-                            imageVector = if (uiState.localMuted) {
-                                Icons.AutoMirrored.Filled.VolumeOff
-                            } else {
-                                Icons.AutoMirrored.Filled.VolumeUp
-                            },
-                            contentDescription = if (uiState.localMuted) "ミュート解除" else "ミュート"
-                        )
-                    }
+                // ミュート（停止ボタンは役割が被るため設定画面へ）
+                IconButton(
+                    onClick = onToggleMute,
+                    colors = IconButtonDefaults.iconButtonColors(
+                        containerColor = if (uiState.localMuted) {
+                            MaterialTheme.colorScheme.errorContainer
+                        } else {
+                            Color.Transparent
+                        },
+                        contentColor = if (uiState.localMuted) {
+                            MaterialTheme.colorScheme.onErrorContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        }
+                    )
+                ) {
+                    Icon(
+                        imageVector = if (uiState.localMuted) {
+                            Icons.AutoMirrored.Filled.VolumeOff
+                        } else {
+                            Icons.AutoMirrored.Filled.VolumeUp
+                        },
+                        contentDescription = if (uiState.localMuted) "ミュート解除" else "ミュート"
+                    )
+                }
 
-                    IconButton(
-                        onClick = onStopPlayback,
-                        enabled = uiState.isPlaying,
-                        colors = IconButtonDefaults.iconButtonColors(
-                            containerColor = if (uiState.isPlaying) {
-                                MaterialTheme.colorScheme.primaryContainer
-                            } else {
-                                Color.Transparent
-                            },
-                            contentColor = if (uiState.isPlaying) {
-                                MaterialTheme.colorScheme.onPrimaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            }
-                        )
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Stop,
-                            contentDescription = "再生停止"
-                        )
-                    }
-
-                    IconButton(onClick = onOpenSettings) {
-                        Icon(Icons.Default.Settings, contentDescription = "設定")
-                    }
-
-                    IconButton(onClick = onRequestExit) {
-                        Icon(
-                            imageVector = Icons.Default.PowerSettingsNew,
-                            contentDescription = "アプリ終了"
-                        )
-                    }
+                // 設定画面への入口（自動送信・アバター・診断・終了等は全て中）
+                IconButton(onClick = onOpenSettings) {
+                    Icon(Icons.Default.Settings, contentDescription = "設定")
                 }
             }
-
-            Spacer(modifier = Modifier.height(4.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    PlaybackStatusBadge(
-                        uiState = uiState,
-                        onReconnect = onReconnect
+                // Voiceタイプ（ロールがあれば「女性ボイス（後輩）」表示）
+                Box {
+                    val currentLabel = uiState.availableVoicePresets
+                        .firstOrNull { it.id == uiState.currentVoice }?.displayLabel
+                        ?: uiState.currentVoice
+                    FilterChip(
+                        selected = true,
+                        onClick = { voiceMenuExpanded = true },
+                        label = { Text("声: $currentLabel", fontSize = 12.sp) }
                     )
-
-                    // Voice selector dropdown chip
-                    Box {
-                        val currentLabel = uiState.availableVoicePresets
-                            .firstOrNull { it.id == uiState.currentVoice }?.label
-                            ?: uiState.currentVoice
-                        FilterChip(
-                            selected = true,
-                            onClick = { voiceMenuExpanded = true },
-                            label = { Text("声: $currentLabel", fontSize = 12.sp) }
-                        )
-
-                        DropdownMenu(
-                            expanded = voiceMenuExpanded,
-                            onDismissRequest = { voiceMenuExpanded = false }
-                        ) {
-                            uiState.availableVoicePresets.forEach { preset ->
-                                DropdownMenuItem(
-                                    text = { Text(preset.label) },
-                                    onClick = {
-                                        voiceMenuExpanded = false
-                                        onSelectVoice(preset.id)
-                                    }
-                                )
-                            }
+                    DropdownMenu(
+                        expanded = voiceMenuExpanded,
+                        onDismissRequest = { voiceMenuExpanded = false }
+                    ) {
+                        uiState.availableVoicePresets.forEach { preset ->
+                            DropdownMenuItem(
+                                text = { Text(preset.displayLabel) },
+                                onClick = {
+                                    voiceMenuExpanded = false
+                                    onSelectVoice(preset.id)
+                                }
+                            )
                         }
                     }
                 }
 
-                // Auto Send Switch
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("自動送信", fontSize = 12.sp)
-                    Spacer(modifier = Modifier.width(6.dp))
+                    val hfLabel = when (handsFreeState) {
+                        HandsFreeState.OFF -> "ハンズフリー"
+                        HandsFreeState.LISTENING -> "聞き取り中"
+                        HandsFreeState.WAITING_REPLY -> "返答待ち"
+                        HandsFreeState.ECHO_GUARD -> "残響待ち"
+                    }
+                    Text(hfLabel, fontSize = 12.sp)
+                    Spacer(modifier = Modifier.width(4.dp))
                     Switch(
-                        checked = autoSendSpeech,
-                        onCheckedChange = onToggleAutoSend
+                        checked = handsFreeState != HandsFreeState.OFF,
+                        onCheckedChange = onToggleHandsFree
                     )
                 }
-            }
-
-            // Diagnostics line: route target, queue count, last heartbeat
-            val routeLabel = when (uiState.routeTarget) {
-                "phone" -> "スマホ"
-                "pc" -> "PC"
-                "none" -> "ミュート"
-                else -> "-"
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "出力先: $routeLabel",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    text = "待機: ${uiState.queuedCount}件",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    text = "HB: ${uiState.lastHeartbeatTimeText}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
             }
         }
     }
@@ -940,7 +849,12 @@ private fun PlaybackStatusBadge(
 private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
 @Composable
-private fun ChatLogView(logs: List<LogMessage>, compact: Boolean = false) {
+private fun ChatLogView(
+    logs: List<LogMessage>,
+    compact: Boolean = false,
+    bubbleAlpha: Float = 0.92f,
+    modifier: Modifier = Modifier
+) {
     val listState = rememberLazyListState()
     // Auto-follow only while the user is at the bottom. Scrolling up to
     // read history turns it off until they return to the bottom, so new
@@ -972,18 +886,18 @@ private fun ChatLogView(logs: List<LogMessage>, compact: Boolean = false) {
 
     LazyColumn(
         state = listState,
-        modifier = Modifier.fillMaxSize(),
+        modifier = modifier,
         verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp),
         contentPadding = PaddingValues(vertical = 10.dp)
     ) {
         items(logs, key = { it.id }) { log ->
-            ChatLogItem(log = log, compact = compact)
+            ChatLogItem(log = log, compact = compact, bubbleAlpha = bubbleAlpha)
         }
     }
 }
 
 @Composable
-private fun ChatLogItem(log: LogMessage, compact: Boolean = false) {
+private fun ChatLogItem(log: LogMessage, compact: Boolean = false, bubbleAlpha: Float = 0.92f) {
     val bodyStyle = if (compact) {
         MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp, lineHeight = 17.sp)
     } else {
@@ -999,7 +913,7 @@ private fun ChatLogItem(log: LogMessage, compact: Boolean = false) {
             ) {
                 Card(
                     colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f)
+                        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = bubbleAlpha)
                     ),
                     shape = RoundedCornerShape(14.dp, 14.dp, 4.dp, 14.dp),
                     modifier = Modifier.widthIn(max = cardMaxWidth)
@@ -1025,7 +939,7 @@ private fun ChatLogItem(log: LogMessage, compact: Boolean = false) {
             ) {
                 Card(
                     colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.92f)
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = bubbleAlpha)
                     ),
                     shape = RoundedCornerShape(14.dp, 14.dp, 14.dp, 4.dp),
                     modifier = Modifier.widthIn(max = cardMaxWidth)
@@ -1053,7 +967,7 @@ private fun ChatLogItem(log: LogMessage, compact: Boolean = false) {
                 contentAlignment = Alignment.Center
             ) {
                 Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.9f),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = bubbleAlpha),
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Text(
@@ -1069,185 +983,411 @@ private fun ChatLogItem(log: LogMessage, compact: Boolean = false) {
 }
 
 /**
- * Hangar-style stage background: dark metal panels with teal accent
- * lighting, matching the Hangar Space mood. Kept dark enough that the
- * avatar stays clearly readable in front of it.
+ * Hangar-style stage background, modelled on the Hangar Space: blue-black
+ * base (#0d1117-#10151d), steel scaffolding with X-braces and orange
+ * handrails on both sides, a crane hook silhouette, ceiling duct lines,
+ * orange point lamps, a cold blue opening at the back, hazard-striped
+ * floor markings with wet reflections, and thin steam. Low saturation;
+ * warm colour concentrates in the lamps and floor. Orange #ff7a1a is the
+ * main accent; teal #2dd4bf appears only as small status glow points.
+ * The left (avatar) side is brighter and denser; the right (log) side
+ * gets a scrim so translucent log text stays readable.
  */
 @Composable
 private fun HangarBackground(modifier: Modifier = Modifier) {
     Canvas(modifier = modifier) {
         if (size.width <= 0f || size.height <= 0f) return@Canvas
-        // Base metal gradient
+        val w = size.width
+        val h = size.height
+        val horizon = h * 0.82f
+        val orange = Color(0xFFFF7A1A)
+        val amber = Color(0xFFFFB020)
+        val teal = Color(0xFF2DD4BF)
+        val steel = Color(0xFF3A4654)
+        val steelDark = Color(0xFF232C37)
+        val silhouette = Color(0xFF161D26)
+
+        // Base: blue-black metal
         drawRect(
             brush = Brush.verticalGradient(
-                colors = listOf(Color(0xFF1B2530), Color(0xFF11161D), Color(0xFF0B0F14))
+                colors = listOf(Color(0xFF10151D), Color(0xFF0D1117), Color(0xFF0A0E13))
             )
         )
-        // Soft teal glow behind the avatar (left side)
+
+        // Cold blue opening at the back (behind-left of the avatar)
+        drawRect(
+            brush = Brush.radialGradient(
+                colors = listOf(Color(0x594A7FB5), Color.Transparent),
+                center = Offset(w * 0.30f, h * 0.40f),
+                radius = w * 0.55f
+            ),
+            topLeft = Offset(0f, 0f),
+            size = androidx.compose.ui.geometry.Size(w * 0.72f, horizon)
+        )
+        // Door slit of cold light
+        drawRect(
+            color = Color(0x336FA8D8),
+            topLeft = Offset(w * 0.055f, h * 0.16f),
+            size = androidx.compose.ui.geometry.Size(w * 0.018f, horizon - h * 0.16f)
+        )
+        drawRect(
+            color = Color(0x1F6FA8D8),
+            topLeft = Offset(w * 0.50f, h * 0.20f),
+            size = androidx.compose.ui.geometry.Size(w * 0.012f, horizon - h * 0.20f)
+        )
+
+        // Wall panel seams
+        val panelLine = Color(0x149FB3C8)
+        for (i in 1 until 6) {
+            val x = w * i / 6f
+            drawLine(panelLine, Offset(x, 0f), Offset(x, horizon), strokeWidth = 1.5f)
+        }
+        drawLine(panelLine, Offset(0f, h * 0.34f), Offset(w, h * 0.34f), strokeWidth = 1.5f)
+        drawLine(panelLine, Offset(0f, h * 0.58f), Offset(w, h * 0.58f), strokeWidth = 1.5f)
+
+        // Ceiling duct / piping horizontal lines
+        drawRect(
+            color = Color(0xFF1A222D),
+            topLeft = Offset(0f, h * 0.045f),
+            size = androidx.compose.ui.geometry.Size(w, h * 0.055f)
+        )
+        drawLine(Color(0xFF46566A), Offset(0f, h * 0.045f), Offset(w, h * 0.045f), strokeWidth = 2f)
+        drawLine(Color(0xFF2A3542), Offset(0f, h * 0.10f), Offset(w, h * 0.10f), strokeWidth = 2f)
+        for (i in 0..10) {
+            val x = w * i / 10f
+            drawLine(panelLine, Offset(x, h * 0.045f), Offset(x, h * 0.10f), strokeWidth = 1.5f)
+        }
+        // Thin pipes under the duct
+        drawLine(Color(0xFF39485A), Offset(0f, h * 0.125f), Offset(w, h * 0.125f), strokeWidth = 3f)
+        drawLine(Color(0xFF2A3542), Offset(0f, h * 0.145f), Offset(w, h * 0.145f), strokeWidth = 2f)
+
+        // Scaffolding towers: posts, rails, X-braces, orange handrail.
+        // Left tower is denser/brighter (avatar side), right one dimmer.
+        val scaffold = { left: Float, towerW: Float, alphaScale: Float ->
+            val post = steel.copy(alpha = 0.85f * alphaScale)
+            val brace = steelDark.copy(alpha = 0.9f * alphaScale)
+            val rail = orange.copy(alpha = 0.55f * alphaScale)
+            val top = h * 0.12f
+            val levels = 4
+            drawLine(post, Offset(left, top), Offset(left, horizon), strokeWidth = 5f)
+            drawLine(post, Offset(left + towerW, top), Offset(left + towerW, horizon), strokeWidth = 5f)
+            for (lv in 0..levels) {
+                val y = top + (horizon - top) * lv / levels
+                drawLine(post, Offset(left, y), Offset(left + towerW, y), strokeWidth = 4f)
+                if (lv < levels) {
+                    val y2 = top + (horizon - top) * (lv + 1) / levels
+                    // X-brace
+                    drawLine(brace, Offset(left, y), Offset(left + towerW, y2), strokeWidth = 3f)
+                    drawLine(brace, Offset(left + towerW, y), Offset(left, y2), strokeWidth = 3f)
+                    // Orange handrail just above each platform line
+                    drawLine(rail, Offset(left, y2 - h * 0.035f), Offset(left + towerW, y2 - h * 0.035f), strokeWidth = 3f)
+                    drawLine(rail, Offset(left, y2 - h * 0.07f), Offset(left + towerW, y2 - h * 0.07f), strokeWidth = 2f)
+                }
+            }
+        }
+        scaffold(w * 0.015f, w * 0.11f, 1f)
+        scaffold(w * 0.875f, w * 0.11f, 0.55f)
+
+        // Crane: beam, cable, block and hook silhouette (upper centre-left)
+        drawRect(
+            color = silhouette,
+            topLeft = Offset(0f, h * 0.155f),
+            size = androidx.compose.ui.geometry.Size(w * 0.62f, h * 0.022f)
+        )
+        drawLine(orange.copy(alpha = 0.35f), Offset(0f, h * 0.177f), Offset(w * 0.62f, h * 0.177f), strokeWidth = 2f)
+        val hookX = w * 0.40f
+        drawLine(Color(0xFF55677C), Offset(hookX, h * 0.177f), Offset(hookX, h * 0.30f), strokeWidth = 2.5f)
+        // Pulley block
+        drawRect(
+            color = silhouette,
+            topLeft = Offset(hookX - w * 0.022f, h * 0.30f),
+            size = androidx.compose.ui.geometry.Size(w * 0.044f, h * 0.045f)
+        )
+        drawRect(
+            color = orange.copy(alpha = 0.5f),
+            topLeft = Offset(hookX - w * 0.022f, h * 0.30f),
+            size = androidx.compose.ui.geometry.Size(w * 0.044f, h * 0.045f),
+            style = Stroke(width = 2f)
+        )
+        // Hook curve
+        val hookPath = Path().apply {
+            moveTo(hookX, h * 0.345f)
+            lineTo(hookX, h * 0.375f)
+            cubicTo(
+                hookX, h * 0.405f,
+                hookX - w * 0.045f, h * 0.405f,
+                hookX - w * 0.045f, h * 0.378f
+            )
+            cubicTo(
+                hookX - w * 0.045f, h * 0.362f,
+                hookX - w * 0.032f, h * 0.356f,
+                hookX - w * 0.024f, h * 0.360f
+            )
+        }
+        drawPath(hookPath, color = Color(0xFF6B7E94), style = Stroke(width = 5f))
+
+        // Equipment silhouettes along the back wall (crates, tank)
+        drawRect(silhouette, Offset(w * 0.16f, horizon - h * 0.09f),
+            androidx.compose.ui.geometry.Size(w * 0.09f, h * 0.09f))
+        drawRect(silhouette, Offset(w * 0.185f, horizon - h * 0.145f),
+            androidx.compose.ui.geometry.Size(w * 0.06f, h * 0.055f))
+        drawRect(Color(0xFF1B242F), Offset(w * 0.56f, horizon - h * 0.16f),
+            androidx.compose.ui.geometry.Size(w * 0.055f, h * 0.16f))
+        drawLine(orange.copy(alpha = 0.30f), Offset(w * 0.56f, horizon - h * 0.10f),
+            Offset(w * 0.615f, horizon - h * 0.10f), strokeWidth = 2f)
+
+        // Orange point lamps with glow bleed (warm light sources)
+        val lamps = listOf(
+            Offset(w * 0.07f, h * 0.20f),
+            Offset(w * 0.30f, h * 0.13f),
+            Offset(w * 0.58f, h * 0.24f),
+            Offset(w * 0.93f, h * 0.18f),
+            Offset(w * 0.78f, h * 0.42f)
+        )
+        lamps.forEach { c ->
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(orange.copy(alpha = 0.34f), Color.Transparent),
+                    center = c, radius = w * 0.16f
+                ),
+                radius = w * 0.16f, center = c
+            )
+            drawCircle(amber.copy(alpha = 0.95f), radius = 4.5f, center = c)
+            drawCircle(Color(0xFFFFE3B3), radius = 2f, center = c)
+        }
+        // Teal only as tiny status glow points
+        listOf(
+            Offset(w * 0.135f, h * 0.47f),
+            Offset(w * 0.615f, h * 0.55f),
+            Offset(w * 0.885f, h * 0.63f)
+        ).forEach { c ->
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(teal.copy(alpha = 0.30f), Color.Transparent),
+                    center = c, radius = w * 0.045f
+                ),
+                radius = w * 0.045f, center = c
+            )
+            drawCircle(teal.copy(alpha = 0.9f), radius = 2.5f, center = c)
+        }
+
+        // Warm glow behind the avatar (left side brighter)
         drawCircle(
             brush = Brush.radialGradient(
-                colors = listOf(Color(0x2E2DD4BF), Color.Transparent),
-                center = Offset(size.width * 0.34f, size.height * 0.42f),
-                radius = size.width * 0.62f
+                colors = listOf(Color(0x2EFF7A1A), Color.Transparent),
+                center = Offset(w * 0.32f, h * 0.46f),
+                radius = w * 0.58f
             ),
-            radius = size.width * 0.62f,
-            center = Offset(size.width * 0.34f, size.height * 0.42f)
+            radius = w * 0.58f,
+            center = Offset(w * 0.32f, h * 0.46f)
         )
-        val panelLine = Color(0x1A9FB3C8)
-        val tealLine = Color(0x402DD4BF)
-        // Wall panel seams
-        val seamCount = 5
-        for (i in 1 until seamCount) {
-            val x = size.width * i / seamCount
-            drawLine(panelLine, Offset(x, 0f), Offset(x, size.height * 0.82f), strokeWidth = 1.5f)
-        }
-        drawLine(panelLine, Offset(0f, size.height * 0.30f), Offset(size.width, size.height * 0.30f), strokeWidth = 1.5f)
-        // Teal guide light strip along the wall
-        drawLine(tealLine, Offset(0f, size.height * 0.30f + 3f), Offset(size.width, size.height * 0.30f + 3f), strokeWidth = 2f)
-        // Floor: horizon + perspective seams converging toward center-left
-        val horizon = size.height * 0.82f
-        drawLine(Color(0x332DD4BF), Offset(0f, horizon), Offset(size.width, horizon), strokeWidth = 2f)
-        val vanishX = size.width * 0.34f
+
+        // Floor
+        drawRect(
+            brush = Brush.verticalGradient(
+                colors = listOf(Color(0xFF141B24), Color(0xFF0B0F14)),
+                startY = horizon, endY = h
+            ),
+            topLeft = Offset(0f, horizon),
+            size = androidx.compose.ui.geometry.Size(w, h - horizon)
+        )
+        // Perspective floor seams
+        val vanishX = w * 0.34f
         for (i in 0..6) {
-            val bottomX = size.width * i / 6f
-            drawLine(panelLine, Offset(vanishX, horizon), Offset(bottomX, size.height), strokeWidth = 1.5f)
+            drawLine(panelLine, Offset(vanishX, horizon), Offset(w * i / 6f, h), strokeWidth = 1.5f)
         }
-        drawLine(panelLine, Offset(0f, size.height * 0.92f), Offset(size.width, size.height * 0.92f), strokeWidth = 1.5f)
+        drawLine(panelLine, Offset(0f, h * 0.92f), Offset(w, h * 0.92f), strokeWidth = 1.5f)
+
+        // Wet reflections: soft vertical streaks under the lamps
+        lamps.forEach { c ->
+            drawRect(
+                brush = Brush.verticalGradient(
+                    colors = listOf(orange.copy(alpha = 0.16f), Color.Transparent),
+                    startY = horizon, endY = h
+                ),
+                topLeft = Offset(c.x - w * 0.012f, horizon),
+                size = androidx.compose.ui.geometry.Size(w * 0.024f, h - horizon)
+            )
+        }
         // Floor pool of light under the avatar
         drawOval(
             brush = Brush.radialGradient(
-                colors = listOf(Color(0x262DD4BF), Color.Transparent),
-                center = Offset(size.width * 0.34f, size.height * 0.90f),
-                radius = size.width * 0.34f
+                colors = listOf(Color(0x30FF7A1A), Color.Transparent),
+                center = Offset(w * 0.32f, h * 0.90f),
+                radius = w * 0.34f
             ),
-            topLeft = Offset(size.width * 0.02f, size.height * 0.845f),
-            size = androidx.compose.ui.geometry.Size(size.width * 0.64f, size.height * 0.11f)
+            topLeft = Offset(0f, h * 0.84f),
+            size = androidx.compose.ui.geometry.Size(w * 0.64f, h * 0.12f)
+        )
+
+        // Hazard band divider at the horizon: 8dp tall, -45deg stripes
+        // (#ff7a1a 14px / #14171c 14px)
+        val bandH = 8.dp.toPx()
+        val stripe = 14f
+        var bx = -bandH
+        var orangeStripe = true
+        while (bx < w + bandH) {
+            val p = Path().apply {
+                moveTo(bx, horizon)
+                lineTo(bx + stripe, horizon)
+                lineTo(bx + stripe - bandH, horizon + bandH)
+                lineTo(bx - bandH, horizon + bandH)
+                close()
+            }
+            drawPath(p, color = if (orangeStripe) orange.copy(alpha = 0.75f) else Color(0xFF14171C))
+            bx += stripe
+            orangeStripe = !orangeStripe
+        }
+
+        // Parking marking: yellow x black diagonal stripes along the floor front
+        val markTop = h * 0.955f
+        val markH = h * 0.028f
+        var mx = -markH
+        var yellowStripe = true
+        while (mx < w + markH) {
+            val p = Path().apply {
+                moveTo(mx, markTop)
+                lineTo(mx + w * 0.045f, markTop)
+                lineTo(mx + w * 0.045f - markH, markTop + markH)
+                lineTo(mx - markH, markTop + markH)
+                close()
+            }
+            drawPath(
+                p,
+                color = if (yellowStripe) Color(0xFFD9A514).copy(alpha = 0.55f)
+                else Color(0xFF10141A).copy(alpha = 0.8f)
+            )
+            mx += w * 0.045f
+            yellowStripe = !yellowStripe
+        }
+
+        // Thin steam near the floor / left equipment
+        listOf(
+            Offset(w * 0.20f, h * 0.78f) to w * 0.30f,
+            Offset(w * 0.52f, h * 0.84f) to w * 0.36f,
+            Offset(w * 0.10f, h * 0.62f) to w * 0.22f
+        ).forEach { (c, r) ->
+            drawOval(
+                brush = Brush.radialGradient(
+                    colors = listOf(Color.White.copy(alpha = 0.055f), Color.Transparent),
+                    center = c, radius = r
+                ),
+                topLeft = Offset(c.x - r, c.y - r * 0.32f),
+                size = androidx.compose.ui.geometry.Size(r * 2f, r * 0.64f)
+            )
+        }
+
+        // Right-side scrim: one step darker under the log panel
+        // (stands in for backdrop blur; keeps translucent log readable)
+        drawRect(
+            brush = Brush.horizontalGradient(
+                colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.45f)),
+                startX = w * 0.42f, endX = w
+            )
         )
     }
 }
 
+/** Log panel shape: 10dp chamfer on top-right and bottom-left corners. */
+private object LogPanelShape : Shape {
+    override fun createOutline(
+        size: androidx.compose.ui.geometry.Size,
+        layoutDirection: LayoutDirection,
+        density: Density
+    ): Outline {
+        val c = with(density) { 10.dp.toPx() }
+        val path = Path().apply {
+            moveTo(0f, 0f)
+            lineTo(size.width - c, 0f)
+            lineTo(size.width, c)
+            lineTo(size.width, size.height)
+            lineTo(c, size.height)
+            lineTo(0f, size.height - c)
+            close()
+        }
+        return Outline.Generic(path)
+    }
+}
+
+/**
+ * Text input integrated into the log panel: a small blank speech bubble
+ * under the log plus a send button. No mic button (hands-free toggle
+ * replaces it).
+ */
 @Composable
-private fun BottomInputBar(
+private fun LogInputBubble(
     inputText: String,
     onInputTextChange: (String) -> Unit,
-    uiState: ServiceUiState,
-    isListening: Boolean,
+    thinking: Boolean,
     isSending: Boolean,
-    onSelectChannel: (String) -> Unit,
-    onMicClick: () -> Unit,
+    onFocusChanged: (Boolean) -> Unit,
     onSendClick: () -> Unit
 ) {
-    var channelMenuExpanded by remember { mutableStateOf(false) }
-
-    Surface(
-        tonalElevation = 6.dp,
-        shadowElevation = 8.dp,
-        // imePadding keeps the input field visible above the keyboard
-        // (edge-to-edge + adjustResize alone left it covered).
-        modifier = Modifier.fillMaxWidth()
-            .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        verticalAlignment = Alignment.Bottom,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Column(
-            modifier = Modifier
-                .windowInsetsPadding(
-                    WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)
-                )
-                .padding(8.dp)
+        Surface(
+            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.88f),
+            shape = RoundedCornerShape(14.dp, 14.dp, 4.dp, 14.dp),
+            modifier = Modifier.weight(1f)
         ) {
-            if (uiState.availableChannels.size > 1) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("窓口: ", fontSize = 12.sp)
+            BasicTextField(
+                value = inputText,
+                onValueChange = onInputTextChange,
+                textStyle = TextStyle(
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    fontSize = 13.sp,
+                    lineHeight = 17.sp
+                ),
+                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                maxLines = 4,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { onFocusChanged(it.isFocused) }
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                decorationBox = { inner ->
                     Box {
-                        val currentLabel = uiState.availableChannels
-                            .firstOrNull { it.id == uiState.selectedChannel }?.label
-                            ?: uiState.selectedChannel
-                        TextButton(onClick = { channelMenuExpanded = true }) {
-                            Text(currentLabel, fontSize = 12.sp)
+                        if (inputText.isEmpty()) {
+                            Text(
+                                "メッセージ…",
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.55f)
+                            )
                         }
-                        DropdownMenu(
-                            expanded = channelMenuExpanded,
-                            onDismissRequest = { channelMenuExpanded = false }
-                        ) {
-                            uiState.availableChannels.forEach { ch ->
-                                DropdownMenuItem(
-                                    text = { Text(ch.label) },
-                                    onClick = {
-                                        channelMenuExpanded = false
-                                        onSelectChannel(ch.id)
-                                    }
-                                )
-                            }
-                        }
+                        inner()
                     }
                 }
-            }
+            )
+        }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                // Mic Button
-                IconButton(
-                    onClick = onMicClick,
-                    modifier = Modifier
-                        .background(
-                            if (isListening) Color(0xFFE53935) else MaterialTheme.colorScheme.surfaceVariant,
-                            CircleShape
-                        )
-                ) {
-                    Icon(
-                        imageVector = if (isListening) Icons.Default.Stop else Icons.Default.Mic,
-                        contentDescription = "マイク",
-                        tint = if (isListening) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                Spacer(modifier = Modifier.width(6.dp))
-
-                // Input Field
-                OutlinedTextField(
-                    value = inputText,
-                    onValueChange = onInputTextChange,
-                    placeholder = {
-                        Text(if (isListening) "音声聞き取り中…" else "メッセージを入力…")
-                    },
-                    modifier = Modifier.weight(1f),
-                    maxLines = 4,
-                    shape = RoundedCornerShape(20.dp)
+        val canSend = inputText.isNotBlank() && !thinking && !isSending
+        IconButton(
+            onClick = onSendClick,
+            enabled = canSend,
+            modifier = Modifier
+                .size(38.dp)
+                .background(
+                    if (canSend) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.8f),
+                    CircleShape
                 )
-
-                Spacer(modifier = Modifier.width(6.dp))
-
-                // Send Button
-                val canSend = inputText.isNotBlank() && !uiState.thinking && !isSending
-                IconButton(
-                    onClick = onSendClick,
-                    enabled = canSend,
-                    modifier = Modifier
-                        .background(
-                            if (canSend) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.surfaceVariant,
-                            CircleShape
-                        )
-                ) {
-                    if (uiState.thinking || isSending) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(20.dp),
-                            color = MaterialTheme.colorScheme.primary,
-                            strokeWidth = 2.dp
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.Send,
-                            contentDescription = "送信",
-                            tint = if (canSend) MaterialTheme.colorScheme.onPrimary
-                            else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
+        ) {
+            if (thinking || isSending) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                    strokeWidth = 2.dp
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.Send,
+                    contentDescription = "送信",
+                    modifier = Modifier.size(18.dp),
+                    tint = if (canSend) MaterialTheme.colorScheme.onPrimary
+                    else MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }
@@ -1257,6 +1397,19 @@ private fun BottomInputBar(
 private fun SettingsDialog(
     store: ProfileStore,
     uiState: ServiceUiState,
+    autoSendSpeech: Boolean,
+    onToggleAutoSend: (Boolean) -> Unit,
+    showAvatar: Boolean,
+    onToggleShowAvatar: (Boolean) -> Unit,
+    availableAvatars: List<AvatarInfo>,
+    selectedAvatarId: String?,
+    downloadedAvatars: Set<String>,
+    avatarBusy: Boolean,
+    onSelectAvatar: (AvatarInfo) -> Unit,
+    onDownloadAvatar: () -> Unit,
+    onSelectChannel: (String) -> Unit,
+    onSetJiritsu: (Boolean?, Int?) -> Unit,
+    onRequestExit: () -> Unit,
     onDismiss: () -> Unit,
     onServiceAction: (String) -> Unit
 ) {
@@ -1272,12 +1425,21 @@ private fun SettingsDialog(
         mutableStateOf(selectedProfile?.token ?: "")
     }
     var tokenVisible by remember { mutableStateOf(false) }
+    var avatarMenuExpanded by remember { mutableStateOf(false) }
+    var channelMenuExpanded by remember { mutableStateOf(false) }
+    var jiritsuMenuExpanded by remember { mutableStateOf(false) }
 
     val isUrlValid = editUrl.isBlank() || BridgeApiClient.isValidBaseUrl(editUrl)
+    val routeLabel = when (uiState.routeTarget) {
+        "phone" -> "スマホ"
+        "pc" -> "PC"
+        "none" -> "ミュート"
+        else -> "-"
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("接続 ＆ サービス設定") },
+        title = { Text("設定") },
         text = {
             Column(
                 modifier = Modifier
@@ -1285,12 +1447,156 @@ private fun SettingsDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                // ---- 表示・入力（上部バーから格納。基本オン前提） ----
+                Text("表示・入力", fontWeight = FontWeight.Bold)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("アバター表示", fontSize = 13.sp)
+                    Switch(checked = showAvatar, onCheckedChange = onToggleShowAvatar)
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("ハンズフリー自動送信", fontSize = 13.sp)
+                    Switch(checked = autoSendSpeech, onCheckedChange = onToggleAutoSend)
+                }
+
+                // ---- 自立モード（上部バーには置かない） ----
+                HorizontalDivider()
+                Text("自立モード", fontWeight = FontWeight.Bold)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("沈黙が続いたら自分から話す", fontSize = 13.sp)
+                    Switch(
+                        checked = uiState.jiritsu.enabled,
+                        onCheckedChange = { onSetJiritsu(it, null) }
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("間隔: ", fontSize = 13.sp)
+                    Box {
+                        TextButton(onClick = { jiritsuMenuExpanded = true }) {
+                            Text("${uiState.jiritsu.intervalMin}分", fontSize = 13.sp)
+                        }
+                        DropdownMenu(
+                            expanded = jiritsuMenuExpanded,
+                            onDismissRequest = { jiritsuMenuExpanded = false }
+                        ) {
+                            listOf(5, 10, 15, 30, 60).forEach { min ->
+                                DropdownMenuItem(
+                                    text = { Text("${min}分") },
+                                    onClick = {
+                                        jiritsuMenuExpanded = false
+                                        onSetJiritsu(null, min)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        "直近1時間 ${uiState.jiritsu.firesLastHour}/${uiState.jiritsu.hourlyCap}回",
+                        fontSize = 12.sp
+                    )
+                }
+                Text(
+                    "1回ごとに音声窓口の往復が発生します。ブリッジ再起動でオフに戻ります。",
+                    fontSize = 11.sp
+                )
+                if (uiState.availableChannels.size > 1) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("窓口: ", fontSize = 13.sp)
+                        Box {
+                            val currentLabel = uiState.availableChannels
+                                .firstOrNull { it.id == uiState.selectedChannel }?.label
+                                ?: uiState.selectedChannel
+                            TextButton(onClick = { channelMenuExpanded = true }) {
+                                Text(currentLabel, fontSize = 13.sp)
+                            }
+                            DropdownMenu(
+                                expanded = channelMenuExpanded,
+                                onDismissRequest = { channelMenuExpanded = false }
+                            ) {
+                                uiState.availableChannels.forEach { ch ->
+                                    DropdownMenuItem(
+                                        text = { Text(ch.label) },
+                                        onClick = {
+                                            channelMenuExpanded = false
+                                            onSelectChannel(ch.id)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ---- アバター選択 ----
+                if (availableAvatars.isNotEmpty()) {
+                    HorizontalDivider()
+                    Text("アバター選択", fontWeight = FontWeight.Bold)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box {
+                            val selected = availableAvatars.firstOrNull { it.id == selectedAvatarId }
+                            TextButton(onClick = { avatarMenuExpanded = true }, enabled = !avatarBusy) {
+                                Text(
+                                    (selected?.label ?: "未選択") +
+                                        if (selected != null && selected.id in downloadedAvatars) "（取得済み）" else ""
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = avatarMenuExpanded,
+                                onDismissRequest = { avatarMenuExpanded = false }
+                            ) {
+                                availableAvatars.forEach { avatar ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                avatar.label +
+                                                    (if (avatar.id in downloadedAvatars) "（取得済み）" else "（未取得）") +
+                                                    " / モーション${avatar.motions.size}種"
+                                            )
+                                        },
+                                        onClick = {
+                                            avatarMenuExpanded = false
+                                            onSelectAvatar(avatar)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                        val selected = availableAvatars.firstOrNull { it.id == selectedAvatarId }
+                        if (selected != null && selected.id !in downloadedAvatars) {
+                            OutlinedButton(enabled = !avatarBusy, onClick = onDownloadAvatar) {
+                                Text(if (avatarBusy) "取得中…" else "ダウンロード")
+                            }
+                        }
+                    }
+                }
+
+                // ---- 診断・操作（出力先/待機/HB/停止/再接続） ----
+                HorizontalDivider()
+                Text("状態・診断", fontWeight = FontWeight.Bold)
                 Text("状態: ${uiState.status.name} (${uiState.statusDetail})")
                 Text(
-                    "出力先: ${uiState.routeTarget} / 再生中: ${if (uiState.isPlaying) "はい" else "いいえ"} / 待機: ${uiState.queuedCount}件"
+                    "出力先: $routeLabel / 再生中: ${if (uiState.isPlaying) "はい" else "いいえ"} / 待機: ${uiState.queuedCount}件"
                 )
                 Text(
                     "最終HB: ${uiState.lastHeartbeatTimeText} / PC: ${if (uiState.pcOnline) "ON" else "OFF"} / スマホ: ${if (uiState.phoneOnline) "ON" else "OFF"}"
+                )
+                PlaybackStatusBadge(
+                    uiState = uiState,
+                    onReconnect = { onServiceAction(MuseBridgeService.ACTION_RECONNECT) }
                 )
 
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1369,6 +1675,21 @@ private fun SettingsDialog(
                     ) {
                         Text("保存して再接続")
                     }
+                }
+
+                // ---- 終了（上部バーには置かない） ----
+                HorizontalDivider()
+                OutlinedButton(
+                    onClick = onRequestExit,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PowerSettingsNew,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("アプリを終了")
                 }
             }
         },

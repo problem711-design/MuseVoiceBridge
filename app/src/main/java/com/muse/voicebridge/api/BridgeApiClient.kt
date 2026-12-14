@@ -4,6 +4,7 @@ import com.muse.voicebridge.model.AvatarInfo
 import com.muse.voicebridge.model.AvatarPackage
 import com.muse.voicebridge.model.AvatarPackageFile
 import com.muse.voicebridge.model.ChannelInfo
+import com.muse.voicebridge.model.JiritsuInfo
 import com.muse.voicebridge.model.VoicePreset
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -141,17 +142,31 @@ object BridgeApiClient {
                     val current = obj.optString("current", "muse")
                     val arr = obj.optJSONArray("presets") ?: JSONArray()
                     val list = (0 until arr.length()).mapNotNull { i ->
-                        val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                        val id = o.optString("id", "").takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                        VoicePreset(
-                            id = id,
-                            label = o.optString("label", id)
-                        )
+                        arr.optJSONObject(i)?.let { parseVoicePreset(it) }
                     }
                     Pair(current, list)
                 }
             }
         }
+
+    /**
+     * プリセット1件のパース。role は文字列（"後輩"）でも
+     * オブジェクト（{"name": "後輩"} 等）でも受け付け、無ければ null。
+     * SSE の voice_changed（MuseBridgeService）と共用する。
+     */
+    fun parseVoicePreset(o: JSONObject): VoicePreset? {
+        val id = o.optString("id", "").takeIf { it.isNotBlank() } ?: return null
+        val roleObj = o.optJSONObject("role")
+        val role = when {
+            roleObj != null -> listOf("name", "label", "id")
+                .firstNotNullOfOrNull { k -> roleObj.optString(k, "").takeIf { it.isNotBlank() } }
+            o.has("role") && !o.isNull("role") ->
+                o.optString("role", "").takeIf { it.isNotBlank() }
+            else -> listOf("role_name", "role_label")
+                .firstNotNullOfOrNull { k -> o.optString(k, "").takeIf { it.isNotBlank() } }
+        }
+        return VoicePreset(id = id, label = o.optString("label", id), role = role)
+    }
 
     suspend fun setVoice(baseUrl: String, token: String, presetId: String): Result<Boolean> =
         withContext(Dispatchers.IO) {
@@ -167,6 +182,76 @@ object BridgeApiClient {
                     .build()
                 quickClient.newCall(req).execute().use { resp ->
                     resp.isSuccessful
+                }
+            }
+        }
+
+    /**
+     * 自立モード状態のパース。SSE / heartbeat 応答と共用する。
+     * 部分JSONでも欠けた項目（型が合わない項目も）は [current] の値を
+     * 維持し、既定値で実状態を上書きしない。next_due_in_sec は
+     * 明示的な null のときだけクリアし、キー自体が無ければ維持する。
+     */
+    fun parseJiritsu(o: JSONObject, current: JiritsuInfo = JiritsuInfo()): JiritsuInfo =
+        JiritsuInfo(
+            enabled = o.optBoolean("enabled", current.enabled),
+            intervalMin = o.optInt("interval_min", current.intervalMin),
+            firesLastHour = o.optInt("fires_last_hour", current.firesLastHour),
+            hourlyCap = o.optInt("hourly_cap", current.hourlyCap),
+            nextDueInSec = when {
+                !o.has("next_due_in_sec") -> current.nextDueInSec
+                o.isNull("next_due_in_sec") -> null
+                else -> o.optInt("next_due_in_sec", current.nextDueInSec ?: 0)
+            }
+        )
+
+    suspend fun fetchJiritsu(
+        baseUrl: String,
+        token: String,
+        current: JiritsuInfo = JiritsuInfo()
+    ): Result<JiritsuInfo> =
+        withContext(Dispatchers.IO) {
+            runCatchingCancellable {
+                val url = buildEndpointUrl(baseUrl, "/api/jiritsu")
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer $token")
+                    .get()
+                    .build()
+                quickClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("GET /api/jiritsu failed (HTTP ${resp.code})")
+                    parseJiritsu(JSONObject(resp.body?.string() ?: ""), current)
+                }
+            }
+        }
+
+    /** 自立モードのON/OFF・間隔設定。null の項目は変更しない。 */
+    suspend fun setJiritsu(
+        baseUrl: String,
+        token: String,
+        enabled: Boolean? = null,
+        intervalMin: Int? = null,
+        current: JiritsuInfo = JiritsuInfo()
+    ): Result<JiritsuInfo> =
+        withContext(Dispatchers.IO) {
+            runCatchingCancellable {
+                // 変更項目が無いのに {} を POST しない（呼び出し側の誤りとして失敗させる）
+                require(enabled != null || intervalMin != null) {
+                    "自立モード設定: enabled と intervalMin の両方が null です"
+                }
+                val url = buildEndpointUrl(baseUrl, "/api/jiritsu")
+                val json = JSONObject().apply {
+                    if (enabled != null) put("enabled", enabled)
+                    if (intervalMin != null) put("interval_min", intervalMin)
+                }
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer $token")
+                    .post(json.toString().toRequestBody(jsonMediaType))
+                    .build()
+                quickClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("POST /api/jiritsu failed (HTTP ${resp.code})")
+                    parseJiritsu(JSONObject(resp.body?.string() ?: ""), current)
                 }
             }
         }
