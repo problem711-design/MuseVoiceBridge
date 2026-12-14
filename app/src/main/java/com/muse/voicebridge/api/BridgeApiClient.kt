@@ -276,6 +276,24 @@ object BridgeApiClient {
         }
     }
 
+    /** ネイティブ再生の開始をブリッジへ通知し、WebView側の口パク・
+     *  モーション開始を音声に同期させる。失敗しても再生は止めない。 */
+    suspend fun notifyPlaybackStarted(baseUrl: String, token: String, seq: Long): Result<Boolean> =
+        withContext(Dispatchers.IO) {
+            runCatchingCancellable {
+                val url = buildEndpointUrl(baseUrl, "/api/playback_started")
+                val json = JSONObject().apply { put("seq", seq) }
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer $token")
+                    .post(json.toString().toRequestBody(jsonMediaType))
+                    .build()
+                quickClient.newCall(req).execute().use { resp ->
+                    resp.isSuccessful
+                }
+            }
+        }
+
     suspend fun sendStop(baseUrl: String, token: String): Result<Boolean> =
         withContext(Dispatchers.IO) {
             runCatchingCancellable {

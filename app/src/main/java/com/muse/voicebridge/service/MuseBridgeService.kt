@@ -899,7 +899,7 @@ class MuseBridgeService : LifecycleService() {
                             }
                         }
                         if (tempFile.exists() && tempFile.length() > 0L && !isShuttingDown) {
-                            playFileAndWait(tempFile, item.playbackSpeed, item.text)
+                            playFileAndWait(tempFile, item.playbackSpeed, item.text, item.seq)
                         }
                     } catch (_: CancellationException) {
                         return@launch
@@ -920,7 +920,12 @@ class MuseBridgeService : LifecycleService() {
         }
     }
 
-    private suspend fun playFileAndWait(file: File, playbackSpeed: Float = 1f, text: String = "") {
+    private suspend fun playFileAndWait(
+        file: File,
+        playbackSpeed: Float = 1f,
+        text: String = "",
+        seq: Long = 0L
+    ) {
         suspendCancellableCoroutine { cont ->
             lifecycleScope.launch(Dispatchers.Main) {
                 if (isShuttingDown) {
@@ -943,7 +948,22 @@ class MuseBridgeService : LifecycleService() {
                     if (!isShuttingDown) updateNotification()
                 }
 
+                var startedNotified = false
                 val listener = object : Player.Listener {
+                    override fun onIsPlayingChanged(isPlaying: Boolean) {
+                        // 実際に鳴り始めた時点でブリッジへ通知し、WebView側の
+                        // 口パク・表情・モーション開始を音声に合わせる。
+                        if (isPlaying && !startedNotified && seq > 0L) {
+                            startedNotified = true
+                            val profile = currentProfile ?: return
+                            lifecycleScope.launch(Dispatchers.IO) {
+                                BridgeApiClient.notifyPlaybackStarted(
+                                    profile.baseUrl, profile.token, seq
+                                )
+                            }
+                        }
+                    }
+
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         if (playbackState == Player.STATE_ENDED || playbackState == Player.STATE_IDLE) {
                             player.removeListener(this)
