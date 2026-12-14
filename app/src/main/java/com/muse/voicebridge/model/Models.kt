@@ -37,6 +37,15 @@ data class VoicePreset(
     val label: String
 )
 
+data class ApprovalRequest(
+    val id: String,
+    val title: String,
+    val detail: String,
+    val level: String,
+    val code: String,
+    val expiresAtEpochSec: Double
+)
+
 data class LogMessage(
     val id: Long,
     val role: String, // "user", "muse", "system", "status", "error"
@@ -63,6 +72,8 @@ sealed class BridgeEvent {
         val channels: List<ChannelInfo>
     ) : BridgeEvent()
     data class Error(val message: String) : BridgeEvent()
+    data class ApprovalRequested(val request: ApprovalRequest) : BridgeEvent()
+    data class ApprovalResolved(val id: String, val status: String) : BridgeEvent()
 }
 
 data class ServiceUiState(
@@ -88,5 +99,6 @@ data class ServiceUiState(
     val queuedCount: Int = 0,
     val phoneOnline: Boolean = false,
     val pcOnline: Boolean = false,
-    val logs: List<LogMessage> = emptyList()
+    val logs: List<LogMessage> = emptyList(),
+    val pendingApproval: ApprovalRequest? = null
 )

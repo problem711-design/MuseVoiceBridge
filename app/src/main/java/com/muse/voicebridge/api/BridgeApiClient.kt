@@ -146,6 +146,26 @@ object BridgeApiClient {
             }
         }
 
+    suspend fun respondApproval(
+        baseUrl: String, token: String, approvalId: String,
+        decision: String, code: String?, via: String
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            val url = buildEndpointUrl(baseUrl, "/api/approval/$approvalId/respond")
+            val json = JSONObject().apply {
+                put("decision", decision)
+                if (code != null) put("code", code)
+                put("via", via)
+            }
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $token")
+                .post(json.toString().toRequestBody(jsonMediaType))
+                .build()
+            quickClient.newCall(req).execute().use { resp -> resp.code }
+        }
+    }
+
     suspend fun sendStop(baseUrl: String, token: String): Result<Boolean> =
         withContext(Dispatchers.IO) {
             runCatching {

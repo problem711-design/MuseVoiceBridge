@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.webkit.WebView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -68,12 +69,14 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -87,6 +90,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.navigationevent.NavigationEventInfo
 import androidx.navigationevent.compose.NavigationBackHandler
@@ -99,6 +103,8 @@ import com.muse.voicebridge.model.ConnectionStatus
 import com.muse.voicebridge.model.LogMessage
 import com.muse.voicebridge.model.ServiceUiState
 import com.muse.voicebridge.service.MuseBridgeService
+import com.muse.voicebridge.speech.HandsFreeController
+import com.muse.voicebridge.speech.HandsFreeState
 import com.muse.voicebridge.speech.SpeechRecognizerHelper
 import com.muse.voicebridge.ui.theme.MuseVoiceBridgeTheme
 import kotlinx.coroutines.launch
@@ -195,6 +201,12 @@ private fun MainScreen(
     var autoSendSpeech by rememberSaveable { mutableStateOf(true) }
     var inputText by rememberSaveable { mutableStateOf("") }
     var isSending by remember { mutableStateOf(false) }
+    var showAvatar by rememberSaveable { mutableStateOf(false) }
+    var approvalRecognized by remember { mutableStateOf("") }
+    var activeProfile by remember { mutableStateOf<ConnectionProfile?>(null) }
+    LaunchedEffect(showSettingsDialog) { if (!showSettingsDialog) activeProfile = store.getActiveProfile() }
+
+    val uiStateLatest by rememberUpdatedState(uiState)
 
     fun sendTalkMessage(textToSend: String) {
         if (textToSend.isBlank() || isSending) return
@@ -220,6 +232,21 @@ private fun MainScreen(
         }
     }
 
+    val handsFree = remember {
+        HandsFreeController(
+            helper = speechHelper,
+            scope = scope,
+            onUtterance = { text -> sendTalkMessage(text) },
+            isBusy = {
+                val st = uiStateLatest
+                st.thinking || st.isPlaying || st.queuedCount > 0 || st.pendingApproval != null
+            },
+            onError = { err -> BridgeEventBus.addLog("system", "ハンズフリー停止: $err") }
+        )
+    }
+    val handsFreeState by handsFree.state.collectAsState()
+    DisposableEffect(Unit) { onDispose { handsFree.stop() } }
+
     fun startSpeechCapture() {
         onServiceAction(MuseBridgeService.ACTION_STOP_PLAYBACK)
         speechHelper.startListening(
@@ -243,6 +270,16 @@ private fun MainScreen(
     ) { isGranted ->
         if (isGranted) {
             startSpeechCapture()
+        } else {
+            Toast.makeText(context, "マイクの使用許可が必要です", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val handsFreePermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { isGranted ->
+        if (isGranted) {
+            handsFree.start()
         } else {
             Toast.makeText(context, "マイクの使用許可が必要です", Toast.LENGTH_SHORT).show()
         }
@@ -279,6 +316,69 @@ private fun MainScreen(
             onOpenSettings = { showSettingsDialog = true },
             onRequestExit = { showExitDialog = true }
         )
+
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("アバター", fontSize = 12.sp)
+                Spacer(modifier = Modifier.width(4.dp))
+                Switch(checked = showAvatar, onCheckedChange = { showAvatar = it })
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("ハンズフリー", fontSize = 12.sp)
+                Spacer(modifier = Modifier.width(4.dp))
+                Switch(
+                    checked = handsFreeState != HandsFreeState.OFF,
+                    onCheckedChange = { on ->
+                        if (on) {
+                            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
+                                == PackageManager.PERMISSION_GRANTED
+                            ) handsFree.start() else handsFreePermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        } else {
+                            handsFree.stop()
+                        }
+                    }
+                )
+            }
+            Text(
+                text = when (handsFreeState) {
+                    HandsFreeState.OFF -> ""
+                    HandsFreeState.LISTENING -> "聞き取り中"
+                    HandsFreeState.WAITING_REPLY -> "返答待ち"
+                    HandsFreeState.ECHO_GUARD -> "残響待ち"
+                },
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        if (showAvatar) {
+            val profile = activeProfile
+            if (profile != null && profile.baseUrl.isNotBlank()) {
+                androidx.compose.runtime.key(profile.baseUrl, profile.token) {
+                    AndroidView(
+                        modifier = Modifier.fillMaxWidth().height(340.dp),
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                settings.javaScriptEnabled = true
+                                settings.domStorageEnabled = true
+                                settings.mediaPlaybackRequiresUserGesture = false
+                                loadUrl(
+                                    profile.baseUrl.trim().trimEnd('/') + "/avatar/?embed=phone",
+                                    mapOf("Authorization" to "Bearer ${profile.token}")
+                                )
+                            }
+                        },
+                        onRelease = { it.destroy() }
+                    )
+                }
+            } else {
+                Text("接続先が未設定です", modifier = Modifier.padding(12.dp), fontSize = 12.sp)
+            }
+        }
 
         // Conversation Log Area
         Box(
@@ -317,6 +417,87 @@ private fun MainScreen(
             onSendClick = {
                 sendTalkMessage(inputText)
             }
+        )
+    }
+
+    uiState.pendingApproval?.let { approval ->
+        fun respondApproval(decision: String, code: String?, via: String) {
+            scope.launch {
+                val profile = store.getActiveProfile()
+                val res = BridgeApiClient.respondApproval(
+                    profile.baseUrl, profile.token, approval.id, decision, code, via
+                )
+                val http = res.getOrNull()
+                if (http == 200 || http == 409 || http == 410) {
+                    BridgeEventBus.updateState {
+                        if (it.pendingApproval?.id == approval.id) it.copy(pendingApproval = null) else it
+                    }
+                    approvalRecognized = ""
+                } else if (System.currentTimeMillis() / 1000.0 > approval.expiresAtEpochSec) {
+                    BridgeEventBus.updateState {
+                        if (it.pendingApproval?.id == approval.id) it.copy(pendingApproval = null) else it
+                    }
+                    approvalRecognized = ""
+                } else {
+                    BridgeEventBus.addLog("system", "承認応答に失敗 (HTTP ${http ?: "-"})")
+                }
+            }
+        }
+        // 承認待ちの間だけ声を聞く。相槌だけでは進めない。
+        LaunchedEffect(approval.id) {
+            approvalRecognized = ""
+            // 認識器の奪い合いを避けるため、承認中はハンズフリーを止める（再開は手動）
+            if (handsFreeState != HandsFreeState.OFF) {
+                handsFree.stop()
+                BridgeEventBus.addLog("system", "承認のためハンズフリーを停止しました")
+            }
+            if (approval.level == "L3") return@LaunchedEffect
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED
+            ) return@LaunchedEffect
+            var listenRetries = 0
+            fun listenOnce() {
+                if (BridgeEventBus.uiState.value.pendingApproval?.id != approval.id) return
+                speechHelper.startListening(
+                    onPartialResult = { approvalRecognized = it },
+                    onFinalResult = { text ->
+                        approvalRecognized = text
+                        val normalized = text.replace(" ", "").replace("　", "")
+                        val digitMap = mapOf('０' to '0','１' to '1','２' to '2','３' to '3','４' to '4','５' to '5','６' to '6','７' to '7','８' to '8','９' to '9','零' to '0','一' to '1','二' to '2','三' to '3','四' to '4','五' to '5','六' to '6','七' to '7','八' to '8','九' to '9')
+                        val digits = normalized.mapNotNull { digitMap[it] ?: it.takeIf { c -> c.isDigit() } }.joinToString("")
+                        when {
+                            listOf("キャンセル", "中止", "やめて").any { normalized.contains(it) } ->
+                                respondApproval("reject", null, "voice")
+                            approval.level == "L2" && normalized.contains("承認") && digits == approval.code ->
+                                respondApproval("approve", approval.code, "voice")
+                            approval.level == "L1" && normalized.contains("承認") ->
+                                respondApproval("approve", null, "voice")
+                            else -> {
+                                BridgeEventBus.addLog("system", "相槌として聞きました。承認は未実行です")
+                                listenOnce()
+                            }
+                        }
+                    },
+                    onErrorMsg = {
+                        if (++listenRetries <= 10) {
+                            scope.launch {
+                                kotlinx.coroutines.delay(1000)
+                                listenOnce()
+                            }
+                        }
+                    }
+                )
+            }
+            listenOnce()
+        }
+        DisposableEffect(approval.id) {
+            onDispose { speechHelper.stopListening() }
+        }
+        ApprovalDialog(
+            request = approval,
+            recognizedText = approvalRecognized,
+            onApproveTap = { respondApproval("approve", null, "tap") },
+            onReject = { respondApproval("reject", null, "tap") }
         )
     }
 

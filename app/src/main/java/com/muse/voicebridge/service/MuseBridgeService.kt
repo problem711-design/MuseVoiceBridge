@@ -25,6 +25,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import com.muse.voicebridge.api.BridgeApiClient
 import com.muse.voicebridge.bus.BridgeEventBus
 import com.muse.voicebridge.data.ProfileStore
+import com.muse.voicebridge.model.ApprovalRequest
 import com.muse.voicebridge.model.BridgeEvent
 import com.muse.voicebridge.model.ConnectionProfile
 import com.muse.voicebridge.model.ConnectionStatus
@@ -41,6 +42,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Call
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
@@ -78,6 +80,7 @@ class MuseBridgeService : LifecycleService() {
 
     private val sseClient = BridgeApiClient.newClientBuilder()
         .readTimeout(0, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
@@ -86,6 +89,10 @@ class MuseBridgeService : LifecycleService() {
         .build()
 
     private var connectionJob: Job? = null
+    @Volatile private var connectionGeneration = 0
+    @Volatile private var authFailed = false
+    @Volatile private var currentDownloadCall: Call? = null
+    private val recentSpeakSeqs = ArrayDeque<Long>()
     private var heartbeatJob: Job? = null
     private var currentEventSource: EventSource? = null
     @Volatile
@@ -99,7 +106,7 @@ class MuseBridgeService : LifecycleService() {
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            if (!isShuttingDown && BridgeEventBus.uiState.value.status != ConnectionStatus.CONNECTED) {
+            if (!isShuttingDown && !authFailed && BridgeEventBus.uiState.value.status != ConnectionStatus.CONNECTED) {
                 reconnectNow()
             }
         }
@@ -239,8 +246,11 @@ class MuseBridgeService : LifecycleService() {
         }
     }
 
+    @Synchronized
     private fun reconnectNow() {
         if (isShuttingDown) return
+        authFailed = false
+        val generation = ++connectionGeneration
         connectionJob?.cancel()
         heartbeatJob?.cancel()
         currentEventSource?.cancel()
@@ -285,7 +295,7 @@ class MuseBridgeService : LifecycleService() {
                 }
 
                 val connectedOnce = try {
-                    runSingleSseSession(profile)
+                    runSingleSseSession(profile, generation)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -297,6 +307,14 @@ class MuseBridgeService : LifecycleService() {
                 }
 
                 if (!isActive || isShuttingDown) break
+                if (generation != connectionGeneration) break
+                if (authFailed) {
+                    BridgeEventBus.updateState {
+                        it.copy(status = ConnectionStatus.DISCONNECTED, statusDetail = "認証エラー: トークンを確認して再接続してください", thinking = false)
+                    }
+                    updateNotification()
+                    break
+                }
 
                 attempt = if (connectedOnce) 0 else attempt + 1
                 val waitMs = when (attempt) {
@@ -317,7 +335,7 @@ class MuseBridgeService : LifecycleService() {
         }
     }
 
-    private suspend fun runSingleSseSession(profile: ConnectionProfile): Boolean {
+    private suspend fun runSingleSseSession(profile: ConnectionProfile, generation: Int): Boolean {
         var everConnected = false
         val baseUrl = profile.baseUrl.trim().trimEnd('/')
         val sseUrl = "$baseUrl/api/events?client=phone"
@@ -334,7 +352,9 @@ class MuseBridgeService : LifecycleService() {
             val factory = EventSources.createFactory(sseClient)
             val listener = object : EventSourceListener() {
                 override fun onOpen(eventSource: EventSource, response: Response) {
+                    if (generation != connectionGeneration) return
                     everConnected = true
+                    synchronized(recentSpeakSeqs) { recentSpeakSeqs.clear() }
                     BridgeEventBus.updateState {
                         it.copy(
                             status = ConnectionStatus.CONNECTED,
@@ -374,6 +394,7 @@ class MuseBridgeService : LifecycleService() {
                     type: String?,
                     data: String
                 ) {
+                    if (generation != connectionGeneration) return
                     BridgeEventBus.updateState {
                         it.copy(lastEventTimeText = LocalTime.now().format(timeFmt))
                     }
@@ -386,8 +407,13 @@ class MuseBridgeService : LifecycleService() {
                 }
 
                 override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
+                    if (generation != connectionGeneration) {
+                        if (cont.isActive) cont.resume(Unit)
+                        return
+                    }
                     heartbeatJob?.cancel()
                     val code = response?.code
+                    if (code == 401 || code == 403) authFailed = true
                     val msg = when (code) {
                         401, 403 -> "認証エラー (HTTP $code): トークンを確認してください"
                         else -> t?.message ?: "接続切断 (HTTP ${code ?: "-"})"
@@ -512,6 +538,13 @@ class MuseBridgeService : LifecycleService() {
                     playbackSpeed = obj.optDouble("playback_speed", 1.0)
                         .takeIf { it.isFinite() && it in 0.5..2.0 }?.toFloat() ?: 1f
                 )
+                synchronized(recentSpeakSeqs) {
+                    if (payload.seq != 0L && recentSpeakSeqs.contains(payload.seq)) return
+                    if (payload.seq != 0L) {
+                        recentSpeakSeqs.addLast(payload.seq)
+                        while (recentSpeakSeqs.size > 64) recentSpeakSeqs.removeFirst()
+                    }
+                }
                 BridgeEventBus.updateState { it.copy(lastSubtitle = payload.text) }
                 // ログ表示はsubtitleイベント側で行う。speakでも追加すると二重表示になる。
                 BridgeEventBus.emitEvent(BridgeEvent.Speak(payload))
@@ -519,6 +552,30 @@ class MuseBridgeService : LifecycleService() {
                 if (payload.target == "phone" && !BridgeEventBus.uiState.value.localMuted && !isShuttingDown) {
                     enqueueSpeak(payload)
                 }
+            }
+            "approval_request" -> {
+                val req = ApprovalRequest(
+                    id = obj.optString("id", ""),
+                    title = obj.optString("title", "承認"),
+                    detail = obj.optString("detail", ""),
+                    level = obj.optString("level", "L1"),
+                    code = obj.optString("code", ""),
+                    expiresAtEpochSec = obj.optDouble("expires_at", 0.0)
+                )
+                if (req.id.isNotBlank()) {
+                    BridgeEventBus.updateState { it.copy(pendingApproval = req) }
+                    BridgeEventBus.addLog("system", "承認待ち: ${req.title} (${req.level})")
+                    BridgeEventBus.emitEvent(BridgeEvent.ApprovalRequested(req))
+                    updateNotification()
+                }
+            }
+            "approval_resolved" -> {
+                val id = obj.optString("id", "")
+                val status = obj.optString("status", "")
+                BridgeEventBus.updateState {
+                    if (it.pendingApproval?.id == id) it.copy(pendingApproval = null) else it
+                }
+                BridgeEventBus.emitEvent(BridgeEvent.ApprovalResolved(id, status))
             }
             "error" -> {
                 val msg = obj.optString("message", "Unknown error")
@@ -557,7 +614,9 @@ class MuseBridgeService : LifecycleService() {
                             .url(fullUrl)
                             .header("Authorization", "Bearer ${profile.token}")
                             .build()
-                        apiClient.newCall(wavReq).execute().use { resp ->
+                        val call = apiClient.newCall(wavReq)
+                        currentDownloadCall = call
+                        call.execute().use { resp ->
                             if (!resp.isSuccessful) return@use
                             resp.body?.byteStream()?.use { input ->
                                 tempFile.outputStream().use { output -> input.copyTo(output) }
@@ -570,6 +629,7 @@ class MuseBridgeService : LifecycleService() {
                     } catch (_: Exception) {
                         // 1文失敗しても次の文へ進む
                     } finally {
+                        currentDownloadCall = null
                         tempFile.delete()
                     }
                 }
@@ -624,6 +684,8 @@ class MuseBridgeService : LifecycleService() {
 
     private fun clearPlaybackAndStop(updateNotif: Boolean = true) {
         playbackQueue.clear()
+        currentDownloadCall?.cancel()
+        currentDownloadCall = null
         val stopAction = {
             runCatching {
                 player.stop()

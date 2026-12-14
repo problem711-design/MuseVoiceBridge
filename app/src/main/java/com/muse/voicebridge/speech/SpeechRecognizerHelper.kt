@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.asStateFlow
 class SpeechRecognizerHelper(private val context: Context) {
 
     private var speechRecognizer: SpeechRecognizer? = null
+    @Volatile private var cancelled = false
     private val _isListening = MutableStateFlow(false)
     val isListening = _isListening.asStateFlow()
 
@@ -26,6 +27,7 @@ class SpeechRecognizerHelper(private val context: Context) {
         }
 
         stopAndDestroy()
+        cancelled = false
 
         val sr = SpeechRecognizer.createSpeechRecognizer(context)
         speechRecognizer = sr
@@ -57,11 +59,11 @@ class SpeechRecognizerHelper(private val context: Context) {
 
             override fun onResults(results: Bundle?) {
                 _isListening.value = false
+                if (cancelled) return
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val text = matches?.firstOrNull()
-                if (!text.isNullOrBlank()) {
-                    onFinalResult(text)
-                }
+                // 空結果でも必ずコールバックする（待ち側のハング防止）
+                onFinalResult(text ?: "")
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
@@ -90,8 +92,10 @@ class SpeechRecognizerHelper(private val context: Context) {
     }
 
     fun stopListening() {
+        // 停止後に届いた認識結果で自動送信されないよう、結果を破棄する
+        cancelled = true
         _isListening.value = false
-        runCatching { speechRecognizer?.stopListening() }
+        runCatching { speechRecognizer?.cancel() }
     }
 
     fun destroy() {
