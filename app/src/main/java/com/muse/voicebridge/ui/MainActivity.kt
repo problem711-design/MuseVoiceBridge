@@ -55,6 +55,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Visibility
@@ -446,7 +447,16 @@ private fun MainScreen(
                     }
                 }
             },
-            onOpenSettings = { showSettingsDialog = true }
+            onOpenSettings = { showSettingsDialog = true },
+            onOpenMuseApp = {
+                val launch = context.packageManager.getLaunchIntentForPackage("com.facebook.aura")
+                if (launch != null) {
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(launch)
+                } else {
+                    Toast.makeText(context, "Museアプリが見つかりません", Toast.LENGTH_SHORT).show()
+                }
+            }
         )
 
         // Stage: avatar + conversation log share one area (no hard boundary).
@@ -778,7 +788,8 @@ private fun TopHeaderBar(
     onToggleHandsFree: (Boolean) -> Unit,
     onToggleMute: () -> Unit,
     onSelectVoice: (String) -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onOpenMuseApp: () -> Unit
 ) {
     val statusColor = when (uiState.status) {
         ConnectionStatus.CONNECTED -> Color(0xFF2E7D32)
@@ -849,6 +860,11 @@ private fun TopHeaderBar(
                         },
                         contentDescription = if (uiState.localMuted) "ミュート解除" else "ミュート"
                     )
+                }
+
+                // 本家Museアプリを開く（細かい指示用）
+                IconButton(onClick = onOpenMuseApp) {
+                    Icon(Icons.Default.OpenInNew, contentDescription = "Museアプリを開く")
                 }
 
                 // 設定画面への入口（自動送信・アバター・診断・終了等は全て中）

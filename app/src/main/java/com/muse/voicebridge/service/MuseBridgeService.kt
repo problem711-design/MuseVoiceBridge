@@ -1317,6 +1317,8 @@ class MuseBridgeService : LifecycleService() {
             .setContentText(text)
             .setContentIntent(openIntent)
             .setOngoing(true)
+            .setRequestPromotedOngoing(true)
+            .setShortCriticalText(if (state.isPlaying) "再生中" else if (state.thinking) "考え中" else "待機中")
             .addAction(0, if (state.localMuted) "ミュート解除" else "ミュート", muteIntent)
             .addAction(0, "停止", stopIntent)
             .addAction(0, "終了", shutdownIntent)
