@@ -83,6 +83,7 @@ class AvatarLocalWebViewClient(
                 "X-Content-Type-Options" to "nosniff"
             )
         }
+    }
 
     /** 明示ポートと既定ポート表記（:443 / :80）の揺れを吸収する。 */
     private fun effectivePort(uri: Uri): Int =

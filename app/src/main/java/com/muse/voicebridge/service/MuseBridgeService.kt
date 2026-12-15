@@ -33,7 +33,10 @@ import com.muse.voicebridge.model.SpeakPayload
 import com.muse.voicebridge.speech.AudioRoute
 import com.muse.voicebridge.ui.MainActivity
 import io.github.d4viddf.hyperisland_kit.HyperIslandNotification
-import io.github.d4viddf.hyperisland_kit.models.HyperPicture
+import io.github.d4viddf.hyperisland_kit.HyperPicture
+import io.github.d4viddf.hyperisland_kit.models.ImageTextInfoLeft
+import io.github.d4viddf.hyperisland_kit.models.PicInfo
+import io.github.d4viddf.hyperisland_kit.models.TextInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -1329,7 +1332,9 @@ class MuseBridgeService : LifecycleService() {
                 val hyper = HyperIslandNotification.Builder(this, "muse_voice", "Muse Voice")
                     .setBaseInfo(title = "Muse Voice", content = text, pictureKey = "icon_muse")
                     .addPicture(HyperPicture("icon_muse", this, android.R.drawable.ic_btn_speak_now))
-                    .setSmallIslandIcon("icon_muse")
+                    .setSmallIsland("icon_muse")
+                    .setEnableFloat(false)
+                    .setBigIslandInfo(left = ImageTextInfoLeft(type = 1, picInfo = PicInfo(type = 1, pic = "miui.focus.pic_icon_muse"), textInfo = TextInfo(title = "Muse Voice", content = text)))
                     .setIslandConfig(priority = 2, dismissible = false)
                 builder.addExtras(hyper.buildResourceBundle())
                 val notification = builder.build()
