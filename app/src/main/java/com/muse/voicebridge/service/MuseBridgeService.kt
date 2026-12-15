@@ -32,6 +32,8 @@ import com.muse.voicebridge.model.ConnectionStatus
 import com.muse.voicebridge.model.SpeakPayload
 import com.muse.voicebridge.speech.AudioRoute
 import com.muse.voicebridge.ui.MainActivity
+import io.github.d4viddf.hyperisland_kit.HyperIslandNotification
+import io.github.d4viddf.hyperisland_kit.models.HyperPicture
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -1311,7 +1313,7 @@ class MuseBridgeService : LifecycleService() {
             else if (state.isPlaying) append(" [再生中]")
         }
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle("Muse Voice Bridge")
             .setContentText(text)
@@ -1322,7 +1324,22 @@ class MuseBridgeService : LifecycleService() {
             .addAction(0, if (state.localMuted) "ミュート解除" else "ミュート", muteIntent)
             .addAction(0, "停止", stopIntent)
             .addAction(0, "終了", shutdownIntent)
-            .build()
+        if (HyperIslandNotification.isSupported(this)) {
+            try {
+                val hyper = HyperIslandNotification.Builder(this, "muse_voice", "Muse Voice")
+                    .setBaseInfo(title = "Muse Voice", content = text, pictureKey = "icon_muse")
+                    .addPicture(HyperPicture("icon_muse", this, android.R.drawable.ic_btn_speak_now))
+                    .setSmallIslandIcon("icon_muse")
+                    .setIslandConfig(priority = 2, dismissible = false)
+                builder.addExtras(hyper.buildResourceBundle())
+                val notification = builder.build()
+                notification.extras.putString("miui.focus.param", hyper.buildJsonParam())
+                return notification
+            } catch (_: Exception) {
+                // HyperOS以外・非対応では通常通知に落とす
+            }
+        }
+        return builder.build()
     }
 
     private fun updateNotification() {

@@ -49,6 +49,7 @@ dependencies {
     implementation(libs.androidx.lifecycle.service)
     implementation(libs.androidx.navigationevent)
     implementation(libs.androidx.navigationevent.compose)
+    implementation(libs.hyperisland.kit)
 
     // 通信 & SSE
     implementation(libs.okhttp)

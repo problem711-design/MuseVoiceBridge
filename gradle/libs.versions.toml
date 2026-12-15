@@ -13,6 +13,7 @@ media3 = "1.5.1"
 datastore = "1.1.2"
 coroutines = "1.10.1"
 navigationevent = "1.0.0"
+hyperisland = "0.4.3"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -38,6 +39,7 @@ androidx-datastore-preferences = { group = "androidx.datastore", name = "datasto
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
 androidx-navigationevent = { group = "androidx.navigationevent", name = "navigationevent", version.ref = "navigationevent" }
 androidx-navigationevent-compose = { group = "androidx.navigationevent", name = "navigationevent-compose", version.ref = "navigationevent" }
+hyperisland-kit = { group = "io.github.d4viddf", name = "hyperisland_kit", version.ref = "hyperisland" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
