@@ -13,6 +13,7 @@ import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Looper
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
@@ -1181,7 +1182,23 @@ class MuseBridgeService : LifecycleService() {
                 BridgeEventBus.recordSpokenText(text)
                 updateNotification()
 
+                var playbackFinishedHandled = false
                 fun onPlaybackFinished() {
+                    if (playbackFinishedHandled) return
+                    playbackFinishedHandled = true
+                    // 次の文が残っていない通常終了では AudioFocus を明示解放する。
+                    // 解放しないと次往復のマイク開始と音声経路が競合しやすい。
+                    // 次文が待っている間は隙間を作らないため解放しない。
+                    if (playbackQueue.isEmpty()) {
+                        runCatching {
+                            player.stop()
+                            player.clearMediaItems()
+                        }
+                        Log.d(
+                            "MuseSpeech",
+                            "playback finished, focus released echoGuardMs=${AudioRoute.echoGuardMs(this@MuseBridgeService)}"
+                        )
+                    }
                     if (seq > 0L && !isShuttingDown) {
                         val profile = currentProfile
                         if (profile != null) {

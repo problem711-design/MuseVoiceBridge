@@ -77,8 +77,17 @@ class HandsFreeController(
     private var lastDiscardedEchoAtMs = 0L
 
     private sealed interface ListenOutcome {
-        data class Final(val text: String, val candidates: List<String> = emptyList()) : ListenOutcome
-        data object NoSpeech : ListenOutcome
+        data class Final(
+            val text: String,
+            val candidates: List<String> = emptyList(),
+            val elapsedMs: Long = Long.MAX_VALUE,
+            val beganSpeech: Boolean = true,
+        ) : ListenOutcome
+
+        data class NoSpeech(
+            val elapsedMs: Long = Long.MAX_VALUE,
+            val beganSpeech: Boolean = false,
+        ) : ListenOutcome
         data class Error(val message: String) : ListenOutcome
 
         /** 聞き取り中に再生（busy）が始まったため中断した。[partialText] は途中までの認識結果。 */
@@ -151,6 +160,17 @@ class HandsFreeController(
 
     private suspend fun runLoop() {
         var consecutiveErrors = 0
+        // 開始音誤反応・超短時間終了の連続回数（バックオフ用）
+        var shortEmptyStreak = 0
+        var lastSessionEndedAtMs = 0L
+
+        fun shortEmptyBackoffMs(streak: Int): Long = when {
+            streak <= 1 -> 800L
+            streak == 2 -> 1200L
+            streak == 3 -> 2000L
+            streak == 4 -> 3000L
+            else -> 4000L
+        }
 
         while (isSessionActive) {
             if (hasTimedOut()) {
@@ -165,10 +185,22 @@ class HandsFreeController(
                 continue
             }
 
+            // 前セッション終了から最低限のクールダウンを空ける
+            // （RecognitionService のクリーンアップ完了前に次を起動しない）
+            val cooldownRemaining =
+                RESTART_COOLDOWN_MS - (System.currentTimeMillis() - lastSessionEndedAtMs)
+            if (lastSessionEndedAtMs > 0L && cooldownRemaining > 0L) {
+                delay(cooldownRemaining)
+                if (!isSessionActive) break
+                continue
+            }
+
             _state.value = HandsFreeState.LISTENING
             _volumeLevel.value = 0f
 
-            when (val outcome = awaitSpeechResult()) {
+            val outcome = awaitSpeechResult()
+            lastSessionEndedAtMs = System.currentTimeMillis()
+            when (outcome) {
                 is ListenOutcome.Final -> {
                     consecutiveErrors = 0
                     val trimmed = outcome.text.trim()
@@ -176,8 +208,17 @@ class HandsFreeController(
                     if (trimmed.length <= MIN_VALID_LENGTH &&
                         withoutTrailingPunctuation !in SHORT_REPLY_WHITELIST
                     ) {
+                        // 空結果・短文破棄で 0ms 再起動しない（スピンループ防止）。
+                        // 超短時間終了が続くほど待ちを伸ばす。
+                        if (outcome.elapsedMs < SHORT_SESSION_MS) {
+                            shortEmptyStreak++
+                        } else {
+                            shortEmptyStreak = 0
+                        }
+                        delay(shortEmptyBackoffMs(shortEmptyStreak))
                         continue
                     }
+                    shortEmptyStreak = 0
 
                     // 聞き取りの途中で再生が始まっていた／再生直後の残響なら捨てる。
                     // 中断監視との競合で最終結果が先に届いた場合の最後の砦。
@@ -216,6 +257,7 @@ class HandsFreeController(
 
                 is ListenOutcome.InterruptedByPlayback -> {
                     consecutiveErrors = 0
+                    shortEmptyStreak = 0
                     val partial = outcome.partialText.trim()
                     if (partial.length > MIN_VALID_LENGTH) {
                         discardAsEcho(partial)
@@ -225,7 +267,13 @@ class HandsFreeController(
 
                 is ListenOutcome.NoSpeech -> {
                     if (!isSessionActive) break
-                    delay(ERROR_RETRY_DELAY_MS)
+                    if (outcome.elapsedMs < SHORT_SESSION_MS) {
+                        shortEmptyStreak++
+                        delay(shortEmptyBackoffMs(shortEmptyStreak))
+                    } else {
+                        shortEmptyStreak = 0
+                        delay(ERROR_RETRY_DELAY_MS)
+                    }
                 }
 
                 is ListenOutcome.Error -> {
@@ -236,7 +284,14 @@ class HandsFreeController(
                         callback(outcome.message)
                         break
                     }
-                    delay(ERROR_RETRY_DELAY_MS)
+                    // 連続エラー時はリカバリ猶予を少しずつ伸ばす
+                    delay(
+                        when (consecutiveErrors) {
+                            1 -> ERROR_RETRY_DELAY_MS
+                            2 -> 1500L
+                            else -> 2000L
+                        }
+                    )
                 }
             }
         }
@@ -300,6 +355,8 @@ class HandsFreeController(
                 val latestPartial = java.util.concurrent.atomic.AtomicReference("")
                 val expectedGeneration =
                     java.util.concurrent.atomic.AtomicReference<Long?>(null)
+                val sessionElapsedMs = java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE)
+                val sessionBeganSpeech = AtomicBoolean(true)
 
                 fun finish(outcome: ListenOutcome): Boolean {
                     if (!completed.compareAndSet(false, true)) return false
@@ -374,10 +431,16 @@ class HandsFreeController(
                             finish(
                                 ListenOutcome.Final(
                                     candidates.firstOrNull() ?: "",
-                                    candidates.take(3)
+                                    candidates.take(3),
+                                    sessionElapsedMs.get(),
+                                    sessionBeganSpeech.get()
                                 )
                             )
                         }
+                    },
+                    onSessionTiming = { elapsedMs, beganSpeech ->
+                        sessionElapsedMs.set(elapsedMs)
+                        sessionBeganSpeech.set(beganSpeech)
                     },
                     onErrorMsg = { errorMsg ->
                         if (isSessionActive && currentAttemptId == attemptId) {
@@ -386,7 +449,12 @@ class HandsFreeController(
                     },
                     onNoSpeech = {
                         if (isSessionActive && currentAttemptId == attemptId) {
-                            finish(ListenOutcome.NoSpeech)
+                            finish(
+                                ListenOutcome.NoSpeech(
+                                    sessionElapsedMs.get(),
+                                    sessionBeganSpeech.get()
+                                )
+                            )
                         }
                     },
                 )
@@ -443,6 +511,12 @@ class HandsFreeController(
         const val ECHO_REPEAT_ALLOW_MS = 15_000L
 
         const val ERROR_RETRY_DELAY_MS = 1000L
+
+        /** 前セッション終了から次セッション開始までの最低クールダウン。 */
+        const val RESTART_COOLDOWN_MS = 400L
+
+        /** これ未満で終わる空結果・無発話は開始音誤反応の疑いとしてバックオフ対象。 */
+        const val SHORT_SESSION_MS = 1200L
         const val MAX_CONSECUTIVE_ERRORS = 5
         const val NO_SPEECH_TIMEOUT_MS = 3L * 60L * 1000L
         const val MAX_SESSION_TIMEOUT_MS = 30L * 60L * 1000L
