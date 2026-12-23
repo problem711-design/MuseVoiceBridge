@@ -106,7 +106,7 @@ class ContractTest {
         // セグメント組み立て（listOf("api", "avatars", id)）は末尾セグメントで見る。
         val allSource = mainSources().joinToString("\n") { it.readText() }
         val callsSection = contractJson.substringAfter("\"phone_native_calls\"")
-        val callPaths = Regex("""\["(?:GET|POST|DELETE)",\s*"([^"]+)"\]""")
+        val callPaths = Regex("""\["(?:GET|POST|PUT|DELETE)",\s*"([^"]+)"\]""")
             .findAll(callsSection).map { it.groupValues[1] }.toList()
         assertTrue("phone_native_calls が読めていない", callPaths.size >= 10)
         for (path in callPaths) {

@@ -73,6 +73,112 @@ data class LogMessage(
     val timestampText: String
 )
 
+enum class ChatResidentMode(val wireValue: String) {
+    UNASSIGNED("unassigned"),
+    FIXED("fixed"),
+    SELECTED("selected");
+
+    companion object {
+        fun fromWire(value: String?): ChatResidentMode =
+            entries.firstOrNull { it.wireValue == value } ?: UNASSIGNED
+    }
+}
+
+enum class ChatResidentFilter {
+    ALL,
+    UNASSIGNED,
+    FIXED,
+    SELECTED,
+    APP_OWNED
+}
+
+data class ChatResident(
+    val chatId: String,
+    val name: String? = null,
+    val mode: ChatResidentMode = ChatResidentMode.UNASSIGNED,
+    val preset: String? = null,
+    val avatar: String? = null,
+    val role: String? = null,
+    val assignmentSource: String? = null,
+    val nameSource: String? = null,
+    val presetValid: Boolean = true,
+    val createdAt: String? = null,
+    val updatedAt: String? = null,
+    val lastSeenAt: String? = null,
+    val lastBlockedAt: String? = null,
+    val blockedCount: Int = 0
+)
+
+data class ChatResidentPatch(
+    val name: String? = null,
+    val hasName: Boolean = false,
+    val mode: ChatResidentMode? = null,
+    val hasMode: Boolean = false,
+    val preset: String? = null,
+    val hasPreset: Boolean = false,
+    val avatar: String? = null,
+    val hasAvatar: Boolean = false,
+    val role: String? = null,
+    val hasRole: Boolean = false
+)
+
+data class ChatResidentsSnapshot(
+    val schemaVersion: Int = 1,
+    val unassignedCount: Int = 0,
+    val chats: List<ChatResident> = emptyList()
+)
+
+fun filterAndSortChatResidents(
+    chats: List<ChatResident>,
+    query: String,
+    filter: ChatResidentFilter,
+    presetLabels: Map<String, String> = emptyMap()
+): List<ChatResident> {
+    val q = query.trim().lowercase()
+    return chats
+        .filter { item ->
+            val matchesFilter = when (filter) {
+                ChatResidentFilter.ALL -> true
+                ChatResidentFilter.UNASSIGNED -> item.mode == ChatResidentMode.UNASSIGNED
+                ChatResidentFilter.FIXED -> item.mode == ChatResidentMode.FIXED
+                ChatResidentFilter.SELECTED -> item.mode == ChatResidentMode.SELECTED
+                ChatResidentFilter.APP_OWNED ->
+                    item.assignmentSource == "app" || item.nameSource == "app"
+            }
+            if (!matchesFilter) return@filter false
+            if (q.isEmpty()) return@filter true
+            val presetLabel = item.preset?.let { presetLabels[it] }.orEmpty()
+            listOfNotNull(item.name, item.chatId, item.role, item.preset, presetLabel)
+                .any { it.lowercase().contains(q) }
+        }
+        .sortedWith { a, b ->
+            val groupA = when (a.mode) {
+                ChatResidentMode.UNASSIGNED -> 0
+                ChatResidentMode.SELECTED -> 1
+                ChatResidentMode.FIXED -> 2
+            }
+            val groupB = when (b.mode) {
+                ChatResidentMode.UNASSIGNED -> 0
+                ChatResidentMode.SELECTED -> 1
+                ChatResidentMode.FIXED -> 2
+            }
+            if (groupA != groupB) return@sortedWith groupA.compareTo(groupB)
+            if (a.mode == ChatResidentMode.UNASSIGNED) {
+                val blkCmp = (b.lastBlockedAt ?: "").compareTo(a.lastBlockedAt ?: "")
+                if (blkCmp != 0) return@sortedWith blkCmp
+                val updCmp = (b.updatedAt ?: "").compareTo(a.updatedAt ?: "")
+                if (updCmp != 0) return@sortedWith updCmp
+            } else if (a.mode == ChatResidentMode.FIXED) {
+                val validCmp = a.presetValid.compareTo(b.presetValid) // false(無効)を先に表示
+                if (validCmp != 0) return@sortedWith validCmp
+            }
+            val labelA = (a.name ?: a.chatId).lowercase()
+            val labelB = (b.name ?: b.chatId).lowercase()
+            val nameCmp = labelA.compareTo(labelB)
+            if (nameCmp != 0) nameCmp else a.chatId.compareTo(b.chatId)
+        }
+}
+
 sealed class BridgeEvent {
     data class Status(val state: String) : BridgeEvent()
     data class Subtitle(val role: String, val text: String) : BridgeEvent()
@@ -95,6 +201,7 @@ sealed class BridgeEvent {
     data class Error(val message: String) : BridgeEvent()
     data class ApprovalRequested(val request: ApprovalRequest) : BridgeEvent()
     data class ApprovalResolved(val id: String, val status: String) : BridgeEvent()
+    data class ChatResidentsChanged(val snapshot: ChatResidentsSnapshot) : BridgeEvent()
 }
 
 data class ServiceUiState(
@@ -122,7 +229,9 @@ data class ServiceUiState(
     val pcOnline: Boolean = false,
     val jiritsu: JiritsuInfo = JiritsuInfo(),
     val logs: List<LogMessage> = emptyList(),
-    val pendingApproval: ApprovalRequest? = null
+    val pendingApproval: ApprovalRequest? = null,
+    val chatResidents: List<ChatResident> = emptyList(),
+    val unassignedChatCount: Int = 0
 )
 
 data class AvatarInfo(

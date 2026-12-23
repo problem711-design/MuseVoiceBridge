@@ -55,6 +55,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Settings
@@ -76,8 +77,10 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -85,6 +88,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -115,6 +119,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.navigationevent.NavigationEventInfo
 import androidx.navigationevent.compose.NavigationBackHandler
@@ -127,6 +133,8 @@ import com.muse.voicebridge.speech.AudioRoute
 import com.muse.voicebridge.data.AvatarStore
 import com.muse.voicebridge.data.ProfileStore
 import com.muse.voicebridge.model.AvatarInfo
+import com.muse.voicebridge.model.ChatResidentPatch
+import com.muse.voicebridge.model.ChatResidentsSnapshot
 import com.muse.voicebridge.model.ConnectionProfile
 import com.muse.voicebridge.model.ConnectionStatus
 import com.muse.voicebridge.model.LogMessage
@@ -892,7 +900,7 @@ private fun TopHeaderBar(
                         onClick = { voiceMenuExpanded = true },
                         label = {
                             Text(
-                                "声: $chipLabel",
+                                "アプリ声: $chipLabel",
                                 fontSize = 12.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -1628,275 +1636,407 @@ private fun SettingsDialog(
         else -> "-"
     }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("設定") },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                // ---- 表示・入力（上部バーから格納。基本オン前提） ----
-                Text("表示・入力", fontWeight = FontWeight.Bold)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("アバター表示", fontSize = 13.sp)
-                    Switch(checked = showAvatar, onCheckedChange = onToggleShowAvatar)
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("ハンズフリー自動送信", fontSize = 13.sp)
-                    Switch(checked = autoSendSpeech, onCheckedChange = onToggleAutoSend)
-                }
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var residentsLoading by remember { mutableStateOf(false) }
+    var residentsError by remember { mutableStateOf<String?>(null) }
 
-                // ---- 自立モード（上部バーには置かない） ----
-                HorizontalDivider()
-                Text("自立モード", fontWeight = FontWeight.Bold)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("沈黙が続いたら自分から話す", fontSize = 13.sp)
-                    Switch(
-                        checked = uiState.jiritsu.enabled,
-                        onCheckedChange = { onSetJiritsu(it, null) }
-                    )
+    fun refreshResidents() {
+        val profile = selectedProfile ?: return
+        if (profile.baseUrl.isBlank() || profile.token.isBlank()) return
+        scope.launch {
+            residentsLoading = true
+            residentsError = null
+            val res = BridgeApiClient.fetchChatResidents(profile.baseUrl, profile.token)
+            res.onSuccess { snap ->
+                BridgeEventBus.updateState {
+                    it.copy(chatResidents = snap.chats, unassignedChatCount = snap.unassignedCount)
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("間隔: ", fontSize = 13.sp)
-                    Box {
-                        TextButton(onClick = { jiritsuMenuExpanded = true }) {
-                            Text("${uiState.jiritsu.intervalMin}分", fontSize = 13.sp)
-                        }
-                        DropdownMenu(
-                            expanded = jiritsuMenuExpanded,
-                            onDismissRequest = { jiritsuMenuExpanded = false }
-                        ) {
-                            listOf(5, 10, 15, 30, 60).forEach { min ->
-                                DropdownMenuItem(
-                                    text = { Text("${min}分") },
-                                    onClick = {
-                                        jiritsuMenuExpanded = false
-                                        onSetJiritsu(null, min)
-                                    }
-                                )
-                            }
-                        }
-                    }
-                    Text(
-                        "直近1時間 ${uiState.jiritsu.firesLastHour}/${uiState.jiritsu.hourlyCap}回",
-                        fontSize = 12.sp
-                    )
-                }
-                Text(
-                    "1回ごとに音声窓口の往復が発生します。ブリッジ再起動でオフに戻ります。",
-                    fontSize = 11.sp
-                )
-                if (uiState.availableChannels.size > 1) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("窓口: ", fontSize = 13.sp)
-                        Box {
-                            val currentLabel = uiState.availableChannels
-                                .firstOrNull { it.id == uiState.selectedChannel }?.label
-                                ?: uiState.selectedChannel
-                            TextButton(onClick = { channelMenuExpanded = true }) {
-                                Text(currentLabel, fontSize = 13.sp)
-                            }
-                            DropdownMenu(
-                                expanded = channelMenuExpanded,
-                                onDismissRequest = { channelMenuExpanded = false }
-                            ) {
-                                uiState.availableChannels.forEach { ch ->
-                                    DropdownMenuItem(
-                                        text = { Text(ch.label) },
-                                        onClick = {
-                                            channelMenuExpanded = false
-                                            onSelectChannel(ch.id)
-                                        }
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // ---- アバター選択 ----
-                if (availableAvatars.isNotEmpty()) {
-                    HorizontalDivider()
-                    Text("アバター選択", fontWeight = FontWeight.Bold)
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Box {
-                            val selected = availableAvatars.firstOrNull { it.id == selectedAvatarId }
-                            TextButton(onClick = { avatarMenuExpanded = true }, enabled = !avatarBusy) {
-                                Text(
-                                    (selected?.label ?: "未選択") +
-                                        if (selected != null && selected.id in downloadedAvatars) "（取得済み）" else ""
-                                )
-                            }
-                            DropdownMenu(
-                                expanded = avatarMenuExpanded,
-                                onDismissRequest = { avatarMenuExpanded = false }
-                            ) {
-                                availableAvatars.forEach { avatar ->
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                avatar.label +
-                                                    (if (avatar.id in downloadedAvatars) "（取得済み）" else "（未取得）") +
-                                                    " / モーション${avatar.motions.size}種"
-                                            )
-                                        },
-                                        onClick = {
-                                            avatarMenuExpanded = false
-                                            onSelectAvatar(avatar)
-                                        }
-                                    )
-                                }
-                            }
-                        }
-                        val selected = availableAvatars.firstOrNull { it.id == selectedAvatarId }
-                        if (selected != null) {
-                            // 取得済みはローカル素材の更新として再ダウンロード可能
-                            OutlinedButton(enabled = !avatarBusy, onClick = onDownloadAvatar) {
-                                Text(
-                                    when {
-                                        avatarBusy -> "取得中…"
-                                        selected.id in downloadedAvatars -> "素材を更新"
-                                        else -> "ダウンロード"
-                                    }
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // ---- 診断・操作（出力先/待機/HB/停止/再接続） ----
-                HorizontalDivider()
-                Text("状態・診断", fontWeight = FontWeight.Bold)
-                Text("状態: ${uiState.status.name} (${uiState.statusDetail})")
-                Text(
-                    "出力先: $routeLabel / 再生中: ${if (uiState.isPlaying) "はい" else "いいえ"} / 待機: ${uiState.queuedCount}件"
-                )
-                Text(
-                    "最終HB: ${uiState.lastHeartbeatTimeText} / PC: ${if (uiState.pcOnline) "ON" else "OFF"} / スマホ: ${if (uiState.phoneOnline) "ON" else "OFF"}"
-                )
-                PlaybackStatusBadge(
-                    uiState = uiState,
-                    onReconnect = { onServiceAction(MuseBridgeService.ACTION_RECONNECT) }
-                )
-
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Button(onClick = { onServiceAction(MuseBridgeService.ACTION_RECONNECT) }) {
-                        Text("再接続")
-                    }
-                    Button(onClick = { onServiceAction(MuseBridgeService.ACTION_TOGGLE_MUTE) }) {
-                        Text(if (uiState.localMuted) "解除" else "ミュート")
-                    }
-                    OutlinedButton(onClick = { onServiceAction(MuseBridgeService.ACTION_STOP_PLAYBACK) }) {
-                        Text("停止")
-                    }
-                }
-
-                HorizontalDivider()
-                Text("プロファイル切替", fontWeight = FontWeight.Bold)
-
-                profiles.forEach { p ->
-                    FilterChip(
-                        selected = p.id == activeId,
-                        onClick = {
-                            scope.launch {
-                                store.setActiveProfileId(p.id)
-                                onServiceAction(MuseBridgeService.ACTION_RECONNECT)
-                            }
-                        },
-                        label = { Text(p.name) }
-                    )
-                }
-
-                if (selectedProfile != null) {
-                    OutlinedTextField(
-                        value = editUrl,
-                        onValueChange = { editUrl = it },
-                        label = { Text("接続先 URL") },
-                        isError = !isUrlValid,
-                        supportingText = if (!isUrlValid) {
-                            { Text("http:// または https:// から始まる有効なURLを入力してください") }
-                        } else null,
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = editToken,
-                        onValueChange = { editToken = it },
-                        label = { Text("phone_token") },
-                        singleLine = true,
-                        visualTransformation = if (tokenVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                        trailingIcon = {
-                            IconButton(onClick = { tokenVisible = !tokenVisible }) {
-                                Icon(
-                                    imageVector = if (tokenVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                    contentDescription = if (tokenVisible) "トークンを隠す" else "トークンを表示"
-                                )
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Button(
-                        onClick = {
-                            scope.launch {
-                                store.saveProfile(
-                                    ConnectionProfile(
-                                        id = selectedProfile.id,
-                                        name = selectedProfile.name,
-                                        baseUrl = editUrl,
-                                        token = editToken
-                                    )
-                                )
-                                onServiceAction(MuseBridgeService.ACTION_RECONNECT)
-                                onDismiss()
-                            }
-                        },
-                        enabled = editUrl.isNotBlank() && BridgeApiClient.isValidBaseUrl(editUrl),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("保存して再接続")
-                    }
-                }
-
-                // ---- 終了（上部バーには置かない） ----
-                HorizontalDivider()
-                OutlinedButton(
-                    onClick = onRequestExit,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.PowerSettingsNew,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("アプリを終了")
-                }
+            }.onFailure { err ->
+                residentsError = err.message ?: "チャット住人の取得に失敗しました"
             }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text("閉じる")
+            residentsLoading = false
+        }
+    }
+
+    LaunchedEffect(selectedProfile?.id) {
+        refreshResidents()
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.94f)
+                .fillMaxHeight(0.88f),
+            shape = RoundedCornerShape(16.dp),
+            tonalElevation = 6.dp
+        ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "設定",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "閉じる")
+                    }
+                }
+
+                val residentTabLabel = if (uiState.unassignedChatCount > 0) {
+                    "チャット住人 (${uiState.unassignedChatCount})"
+                } else {
+                    "チャット住人"
+                }
+                PrimaryTabRow(selectedTabIndex = selectedTab) {
+                    Tab(
+                        selected = selectedTab == 0,
+                        onClick = { selectedTab = 0 },
+                        text = { Text("基本・アプリ", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    )
+                    Tab(
+                        selected = selectedTab == 1,
+                        onClick = { selectedTab = 1 },
+                        text = { Text(residentTabLabel, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                ) {
+                    if (selectedTab == 0) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            // ---- 表示・入力（上部バーから格納。基本オン前提） ----
+                            Text("表示・入力", fontWeight = FontWeight.Bold)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("アバター表示", fontSize = 13.sp)
+                                Switch(checked = showAvatar, onCheckedChange = onToggleShowAvatar)
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("ハンズフリー自動送信", fontSize = 13.sp)
+                                Switch(checked = autoSendSpeech, onCheckedChange = onToggleAutoSend)
+                            }
+
+                            // ---- 自立モード（上部バーには置かない） ----
+                            HorizontalDivider()
+                            Text("自立モード", fontWeight = FontWeight.Bold)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("沈黙が続いたら自分から話す", fontSize = 13.sp)
+                                Switch(
+                                    checked = uiState.jiritsu.enabled,
+                                    onCheckedChange = { onSetJiritsu(it, null) }
+                                )
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("間隔: ", fontSize = 13.sp)
+                                Box {
+                                    TextButton(onClick = { jiritsuMenuExpanded = true }) {
+                                        Text("${uiState.jiritsu.intervalMin}分", fontSize = 13.sp)
+                                    }
+                                    DropdownMenu(
+                                        expanded = jiritsuMenuExpanded,
+                                        onDismissRequest = { jiritsuMenuExpanded = false }
+                                    ) {
+                                        listOf(5, 10, 15, 30, 60).forEach { min ->
+                                            DropdownMenuItem(
+                                                text = { Text("${min}分") },
+                                                onClick = {
+                                                    jiritsuMenuExpanded = false
+                                                    onSetJiritsu(null, min)
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                                Text(
+                                    "直近1時間 ${uiState.jiritsu.firesLastHour}/${uiState.jiritsu.hourlyCap}回",
+                                    fontSize = 12.sp
+                                )
+                            }
+                            Text(
+                                "1回ごとに音声窓口の往復が発生します。ブリッジ再起動でオフに戻ります。",
+                                fontSize = 11.sp
+                            )
+                            if (uiState.availableChannels.size > 1) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text("窓口: ", fontSize = 13.sp)
+                                    Box {
+                                        val currentLabel = uiState.availableChannels
+                                            .firstOrNull { it.id == uiState.selectedChannel }?.label
+                                            ?: uiState.selectedChannel
+                                        TextButton(onClick = { channelMenuExpanded = true }) {
+                                            Text(currentLabel, fontSize = 13.sp)
+                                        }
+                                        DropdownMenu(
+                                            expanded = channelMenuExpanded,
+                                            onDismissRequest = { channelMenuExpanded = false }
+                                        ) {
+                                            uiState.availableChannels.forEach { ch ->
+                                                DropdownMenuItem(
+                                                    text = { Text(ch.label) },
+                                                    onClick = {
+                                                        channelMenuExpanded = false
+                                                        onSelectChannel(ch.id)
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // ---- アプリ独自の設定（遊ぶ用） ----
+                            HorizontalDivider()
+                            Text("アプリ独自の設定（遊ぶ用）", fontWeight = FontWeight.Bold)
+                            Text(
+                                "ここ（および上部バー）の声・アバター選択は、アプリ単体で遊ぶ時と音声窓口チャット用です。各チャットの住人設定は『チャット住人』タブで管理されます。",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (availableAvatars.isNotEmpty()) {
+                                Text("アバター選択", fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Box {
+                                        val selected = availableAvatars.firstOrNull { it.id == selectedAvatarId }
+                                        TextButton(onClick = { avatarMenuExpanded = true }, enabled = !avatarBusy) {
+                                            Text(
+                                                (selected?.label ?: "未選択") +
+                                                    if (selected != null && selected.id in downloadedAvatars) "（取得済み）" else ""
+                                            )
+                                        }
+                                        DropdownMenu(
+                                            expanded = avatarMenuExpanded,
+                                            onDismissRequest = { avatarMenuExpanded = false }
+                                        ) {
+                                            availableAvatars.forEach { avatar ->
+                                                DropdownMenuItem(
+                                                    text = {
+                                                        Text(
+                                                            avatar.label +
+                                                                (if (avatar.id in downloadedAvatars) "（取得済み）" else "（未取得）") +
+                                                                " / モーション${avatar.motions.size}種"
+                                                        )
+                                                    },
+                                                    onClick = {
+                                                        avatarMenuExpanded = false
+                                                        onSelectAvatar(avatar)
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+                                    val selected = availableAvatars.firstOrNull { it.id == selectedAvatarId }
+                                    if (selected != null) {
+                                        // 取得済みはローカル素材の更新として再ダウンロード可能
+                                        OutlinedButton(enabled = !avatarBusy, onClick = onDownloadAvatar) {
+                                            Text(
+                                                when {
+                                                    avatarBusy -> "取得中…"
+                                                    selected.id in downloadedAvatars -> "素材を更新"
+                                                    else -> "ダウンロード"
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // ---- 診断・操作（出力先/待機/HB/停止/再接続） ----
+                            HorizontalDivider()
+                            Text("状態・診断", fontWeight = FontWeight.Bold)
+                            Text("状態: ${uiState.status.name} (${uiState.statusDetail})")
+                            Text(
+                                "出力先: $routeLabel / 再生中: ${if (uiState.isPlaying) "はい" else "いいえ"} / 待機: ${uiState.queuedCount}件"
+                            )
+                            Text(
+                                "最終HB: ${uiState.lastHeartbeatTimeText} / PC: ${if (uiState.pcOnline) "ON" else "OFF"} / スマホ: ${if (uiState.phoneOnline) "ON" else "OFF"}"
+                            )
+                            PlaybackStatusBadge(
+                                uiState = uiState,
+                                onReconnect = { onServiceAction(MuseBridgeService.ACTION_RECONNECT) }
+                            )
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Button(onClick = { onServiceAction(MuseBridgeService.ACTION_RECONNECT) }) {
+                                    Text("再接続")
+                                }
+                                Button(onClick = { onServiceAction(MuseBridgeService.ACTION_TOGGLE_MUTE) }) {
+                                    Text(if (uiState.localMuted) "解除" else "ミュート")
+                                }
+                                OutlinedButton(onClick = { onServiceAction(MuseBridgeService.ACTION_STOP_PLAYBACK) }) {
+                                    Text("停止")
+                                }
+                            }
+
+                            HorizontalDivider()
+                            Text("プロファイル切替", fontWeight = FontWeight.Bold)
+
+                            profiles.forEach { p ->
+                                FilterChip(
+                                    selected = p.id == activeId,
+                                    onClick = {
+                                        scope.launch {
+                                            store.setActiveProfileId(p.id)
+                                            onServiceAction(MuseBridgeService.ACTION_RECONNECT)
+                                        }
+                                    },
+                                    label = { Text(p.name) }
+                                )
+                            }
+
+                            if (selectedProfile != null) {
+                                OutlinedTextField(
+                                    value = editUrl,
+                                    onValueChange = { editUrl = it },
+                                    label = { Text("接続先 URL") },
+                                    isError = !isUrlValid,
+                                    supportingText = if (!isUrlValid) {
+                                        { Text("http:// または https:// から始まる有効なURLを入力してください") }
+                                    } else null,
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                OutlinedTextField(
+                                    value = editToken,
+                                    onValueChange = { editToken = it },
+                                    label = { Text("phone_token") },
+                                    singleLine = true,
+                                    visualTransformation = if (tokenVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                                    trailingIcon = {
+                                        IconButton(onClick = { tokenVisible = !tokenVisible }) {
+                                            Icon(
+                                                imageVector = if (tokenVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                                contentDescription = if (tokenVisible) "トークンを隠す" else "トークンを表示"
+                                            )
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Button(
+                                    onClick = {
+                                        scope.launch {
+                                            store.saveProfile(
+                                                ConnectionProfile(
+                                                    id = selectedProfile.id,
+                                                    name = selectedProfile.name,
+                                                    baseUrl = editUrl,
+                                                    token = editToken
+                                                )
+                                            )
+                                            onServiceAction(MuseBridgeService.ACTION_RECONNECT)
+                                            onDismiss()
+                                        }
+                                    },
+                                    enabled = editUrl.isNotBlank() && BridgeApiClient.isValidBaseUrl(editUrl),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("保存して再接続")
+                                }
+                            }
+
+                            // ---- 終了（上部バーには置かない） ----
+                            HorizontalDivider()
+                            OutlinedButton(
+                                onClick = onRequestExit,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.PowerSettingsNew,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("アプリを終了")
+                            }
+                        }
+                    } else {
+                        ChatResidentsTab(
+                            chats = uiState.chatResidents,
+                            unassignedCount = uiState.unassignedChatCount,
+                            availableVoicePresets = uiState.availableVoicePresets,
+                            availableAvatars = availableAvatars,
+                            loading = residentsLoading,
+                            errorMessage = residentsError,
+                            onRefresh = { refreshResidents() },
+                            onSaveResident = { chatId, patch, onDone ->
+                                val profile = selectedProfile
+                                if (profile == null || profile.baseUrl.isBlank() || profile.token.isBlank()) {
+                                    onDone(Result.failure(IllegalStateException("接続先が未設定です")))
+                                    return@ChatResidentsTab
+                                }
+                                scope.launch {
+                                    val res = BridgeApiClient.updateChatResident(
+                                        profile.baseUrl, profile.token, chatId, patch
+                                    )
+                                    res.onSuccess { snap ->
+                                        BridgeEventBus.updateState {
+                                            it.copy(
+                                                chatResidents = snap.chats,
+                                                unassignedChatCount = snap.unassignedCount
+                                            )
+                                        }
+                                    }
+                                    onDone(res)
+                                }
+                            },
+                            onDeleteResident = { chatId, onDone ->
+                                val profile = selectedProfile
+                                if (profile == null || profile.baseUrl.isBlank() || profile.token.isBlank()) {
+                                    onDone(Result.failure(IllegalStateException("接続先が未設定です")))
+                                    return@ChatResidentsTab
+                                }
+                                scope.launch {
+                                    val res = BridgeApiClient.deleteChatResident(
+                                        profile.baseUrl, profile.token, chatId
+                                    )
+                                    res.onSuccess { snap ->
+                                        BridgeEventBus.updateState {
+                                            it.copy(
+                                                chatResidents = snap.chats,
+                                                unassignedChatCount = snap.unassignedCount
+                                            )
+                                        }
+                                    }
+                                    onDone(res)
+                                }
+                            }
+                        )
+                    }
+                }
             }
         }
-    )
+    }
 }
 
 @Composable

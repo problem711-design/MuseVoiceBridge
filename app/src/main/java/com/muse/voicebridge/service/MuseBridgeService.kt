@@ -97,6 +97,8 @@ class MuseBridgeService : LifecycleService() {
     private lateinit var player: ExoPlayer
     private lateinit var connectivityManager: ConnectivityManager
     private var wakeLock: PowerManager.WakeLock? = null
+    @Volatile private var residentsSseGeneration: Long = 0
+    private val residentsLock = Any()
 
     private val sseClient = BridgeApiClient.newClientBuilder()
         .readTimeout(0, TimeUnit.SECONDS)
@@ -463,6 +465,22 @@ class MuseBridgeService : LifecycleService() {
                                         ?: chRes.first,
                                     availableChannels = chRes.second
                                 )
+                            }
+                        }
+                        val residentsGenAtFetch = residentsSseGeneration
+                        val residentsRes = BridgeApiClient.fetchChatResidents(profile.baseUrl, profile.token).getOrNull()
+                        // fetch中にSSE更新が来ていたら古いfetch結果で上書きしない
+                        // （判定と更新をSSE側と同一ロック内で行う）
+                        if (residentsRes != null) {
+                            synchronized(residentsLock) {
+                                if (residentsSseGeneration == residentsGenAtFetch) {
+                                    BridgeEventBus.updateState { st ->
+                                        st.copy(
+                                            chatResidents = residentsRes.chats,
+                                            unassignedChatCount = residentsRes.unassignedCount
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -895,6 +913,19 @@ class MuseBridgeService : LifecycleService() {
                 val msg = obj.optString("message", "Unknown error")
                 BridgeEventBus.addLog("system", "エラー: $msg")
                 BridgeEventBus.emitEvent(BridgeEvent.Error(msg))
+            }
+            "chat_residents_changed" -> {
+                val snap = BridgeApiClient.parseChatResidents(obj)
+                synchronized(residentsLock) {
+                    residentsSseGeneration++
+                    BridgeEventBus.updateState {
+                        it.copy(
+                            chatResidents = snap.chats,
+                            unassignedChatCount = snap.unassignedCount
+                        )
+                    }
+                }
+                BridgeEventBus.emitEvent(BridgeEvent.ChatResidentsChanged(snap))
             }
         }
     }

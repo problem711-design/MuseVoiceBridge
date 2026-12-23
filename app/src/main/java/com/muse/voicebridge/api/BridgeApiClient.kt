@@ -4,6 +4,10 @@ import com.muse.voicebridge.model.AvatarInfo
 import com.muse.voicebridge.model.AvatarPackage
 import com.muse.voicebridge.model.AvatarPackageFile
 import com.muse.voicebridge.model.ChannelInfo
+import com.muse.voicebridge.model.ChatResident
+import com.muse.voicebridge.model.ChatResidentMode
+import com.muse.voicebridge.model.ChatResidentPatch
+import com.muse.voicebridge.model.ChatResidentsSnapshot
 import com.muse.voicebridge.model.JiritsuInfo
 import com.muse.voicebridge.model.VoicePreset
 import kotlinx.coroutines.CancellationException
@@ -473,4 +477,118 @@ object BridgeApiClient {
                 quickClient.newCall(req).execute().use { resp -> resp.isSuccessful }
             }
         }
+
+    private fun JSONObject.optNullableString(key: String): String? =
+        if (has(key) && !isNull(key)) optString(key, "").takeIf { it.isNotBlank() } else null
+
+    /**
+     * チャット住人対応表のパース（GET /api/chats、PUT/DELETE 応答、SSE chat_residents_changed 共用）。
+     */
+    fun parseChatResidents(obj: JSONObject): ChatResidentsSnapshot {
+        val arr = obj.optJSONArray("chats") ?: JSONArray()
+        val list = (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val chatId = o.optString("chat_id", "").takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+            ChatResident(
+                chatId = chatId,
+                name = o.optNullableString("name"),
+                mode = ChatResidentMode.fromWire(o.optNullableString("mode")),
+                preset = o.optNullableString("preset"),
+                avatar = o.optNullableString("avatar"),
+                role = o.optNullableString("role"),
+                assignmentSource = o.optNullableString("assignment_source"),
+                nameSource = o.optNullableString("name_source"),
+                presetValid = o.optBoolean("preset_valid", true),
+                createdAt = o.optNullableString("created_at"),
+                updatedAt = o.optNullableString("updated_at"),
+                lastSeenAt = o.optNullableString("last_seen_at"),
+                lastBlockedAt = o.optNullableString("last_blocked_at"),
+                blockedCount = o.optInt("blocked_count", 0).coerceAtLeast(0)
+            )
+        }
+        val computedUnassigned = list.count { it.mode == ChatResidentMode.UNASSIGNED }
+        val unassignedCount = if (obj.has("unassigned_count") && !obj.isNull("unassigned_count")) {
+            obj.optInt("unassigned_count", computedUnassigned).coerceAtLeast(0)
+        } else {
+            computedUnassigned
+        }
+        return ChatResidentsSnapshot(
+            schemaVersion = obj.optInt("schema_version", 1),
+            unassignedCount = unassignedCount,
+            chats = list
+        )
+    }
+
+    suspend fun fetchChatResidents(
+        baseUrl: String,
+        token: String
+    ): Result<ChatResidentsSnapshot> = withContext(Dispatchers.IO) {
+        runCatchingCancellable {
+            val url = buildEndpointUrl(baseUrl, "/api/chats")
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $token")
+                .get()
+                .build()
+            quickClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("GET /api/chats failed (HTTP ${resp.code})")
+                parseChatResidents(JSONObject(resp.body?.string() ?: "{}"))
+            }
+        }
+    }
+
+    suspend fun updateChatResident(
+        baseUrl: String,
+        token: String,
+        chatId: String,
+        patch: ChatResidentPatch
+    ): Result<ChatResidentsSnapshot> = withContext(Dispatchers.IO) {
+        runCatchingCancellable {
+            val url = buildEndpointUrl(baseUrl, listOf("api", "chats", chatId))
+            val json = JSONObject().apply {
+                if (patch.hasName) put("name", patch.name ?: JSONObject.NULL)
+                if (patch.hasMode && patch.mode != null) put("mode", patch.mode.wireValue)
+                if (patch.hasPreset) put("preset", patch.preset ?: JSONObject.NULL)
+                if (patch.hasAvatar) put("avatar", patch.avatar ?: JSONObject.NULL)
+                if (patch.hasRole) put("role", patch.role ?: JSONObject.NULL)
+            }
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $token")
+                .put(json.toString().toRequestBody(jsonMediaType))
+                .build()
+            quickClient.newCall(req).execute().use { resp ->
+                val body = resp.body?.string() ?: ""
+                if (!resp.isSuccessful) {
+                    val detail = runCatching { JSONObject(body).optString("detail", "") }.getOrNull()
+                    error(if (!detail.isNullOrBlank()) detail else "PUT /api/chats/$chatId failed (HTTP ${resp.code})")
+                }
+                parseChatResidents(JSONObject(body.ifBlank { "{}" }))
+            }
+        }
+    }
+
+    suspend fun deleteChatResident(
+        baseUrl: String,
+        token: String,
+        chatId: String
+    ): Result<ChatResidentsSnapshot> = withContext(Dispatchers.IO) {
+        runCatchingCancellable {
+            val url = buildEndpointUrl(baseUrl, listOf("api", "chats", chatId))
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $token")
+                .delete()
+                .build()
+            quickClient.newCall(req).execute().use { resp ->
+                val body = resp.body?.string() ?: ""
+                if (!resp.isSuccessful) {
+                    val detail = runCatching { JSONObject(body).optString("detail", "") }.getOrNull()
+                    error(if (!detail.isNullOrBlank()) detail else "DELETE /api/chats/$chatId failed (HTTP ${resp.code})")
+                }
+                parseChatResidents(JSONObject(body.ifBlank { "{}" }))
+            }
+        }
+    }
 }
