@@ -8,6 +8,7 @@ import com.muse.voicebridge.model.ChatResident
 import com.muse.voicebridge.model.ChatResidentMode
 import com.muse.voicebridge.model.ChatResidentPatch
 import com.muse.voicebridge.model.ChatResidentsSnapshot
+import com.muse.voicebridge.model.RoleCatalogEntry
 import com.muse.voicebridge.model.JiritsuInfo
 import com.muse.voicebridge.model.VoicePreset
 import kotlinx.coroutines.CancellationException
@@ -497,6 +498,13 @@ object BridgeApiClient {
                 preset = o.optNullableString("preset"),
                 avatar = o.optNullableString("avatar"),
                 role = o.optNullableString("role"),
+                scope = o.optNullableString("scope") ?: "resident",
+                sortOrder = o.optInt("sort_order", 0),
+                isDefault = o.optBoolean("is_default", false),
+                exposeToSpace = o.optBoolean("expose_to_space", true),
+                chatStatus = o.optNullableString("chat_status") ?: "active",
+                roleSource = o.optNullableString("role_source"),
+                roleValid = o.optBoolean("role_valid", true),
                 assignmentSource = o.optNullableString("assignment_source"),
                 nameSource = o.optNullableString("name_source"),
                 presetValid = o.optBoolean("preset_valid", true),
@@ -513,10 +521,24 @@ object BridgeApiClient {
         } else {
             computedUnassigned
         }
+        val rolesArr = obj.optJSONArray("roles") ?: JSONArray()
+        val roles = (0 until rolesArr.length()).mapNotNull { i ->
+            val o = rolesArr.optJSONObject(i) ?: return@mapNotNull null
+            val roleId = o.optString("role_id", "").takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+            RoleCatalogEntry(
+                roleId = roleId,
+                displayName = o.optNullableString("display_name") ?: roleId,
+                defaultVoice = o.optNullableString("default_voice"),
+                defaultAvatar = o.optNullableString("default_avatar"),
+                active = o.optBoolean("active", true)
+            )
+        }
         return ChatResidentsSnapshot(
             schemaVersion = obj.optInt("schema_version", 1),
             unassignedCount = unassignedCount,
-            chats = list
+            chats = list,
+            roles = roles
         )
     }
 
@@ -552,6 +574,12 @@ object BridgeApiClient {
                 if (patch.hasPreset) put("preset", patch.preset ?: JSONObject.NULL)
                 if (patch.hasAvatar) put("avatar", patch.avatar ?: JSONObject.NULL)
                 if (patch.hasRole) put("role", patch.role ?: JSONObject.NULL)
+                if (patch.hasScope && patch.scope != null) put("scope", patch.scope)
+                if (patch.hasSortOrder && patch.sortOrder != null) put("sort_order", patch.sortOrder)
+                if (patch.hasIsDefault && patch.isDefault != null) put("is_default", patch.isDefault)
+                if (patch.hasExposeToSpace && patch.exposeToSpace != null) {
+                    put("expose_to_space", patch.exposeToSpace)
+                }
             }
             val req = Request.Builder()
                 .url(url)

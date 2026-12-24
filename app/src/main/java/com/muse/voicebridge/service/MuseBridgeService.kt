@@ -202,7 +202,7 @@ class MuseBridgeService : LifecycleService() {
                     .setContentType(C.AUDIO_CONTENT_TYPE_SPEECH)
                     .setUsage(C.USAGE_MEDIA)
                     .build(),
-                true
+true
             )
             .build()
 
@@ -921,6 +921,7 @@ class MuseBridgeService : LifecycleService() {
                     BridgeEventBus.updateState {
                         it.copy(
                             chatResidents = snap.chats,
+                            roleCatalog = snap.roles,
                             unassignedChatCount = snap.unassignedCount
                         )
                     }

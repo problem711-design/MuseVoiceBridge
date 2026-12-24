@@ -45,6 +45,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -66,12 +67,14 @@ import com.muse.voicebridge.model.ChatResidentFilter
 import com.muse.voicebridge.model.ChatResidentMode
 import com.muse.voicebridge.model.ChatResidentPatch
 import com.muse.voicebridge.model.ChatResidentsSnapshot
+import com.muse.voicebridge.model.RoleCatalogEntry
 import com.muse.voicebridge.model.VoicePreset
 import com.muse.voicebridge.model.filterAndSortChatResidents
 
 @Composable
 fun ChatResidentsTab(
     chats: List<ChatResident>,
+    roleCatalog: List<RoleCatalogEntry> = emptyList(),
     unassignedCount: Int,
     availableVoicePresets: List<VoicePreset>,
     availableAvatars: List<AvatarInfo>,
@@ -90,6 +93,9 @@ fun ChatResidentsTab(
     }
     val avatarLabels = remember(availableAvatars) {
         availableAvatars.associate { it.id to it.label }
+    }
+    val roleLabels = remember(roleCatalog) {
+        roleCatalog.associate { it.roleId to it.displayName }
     }
 
     val filteredChats = remember(chats, searchQuery, selectedFilter, presetLabels) {
@@ -208,6 +214,7 @@ fun ChatResidentsTab(
                 items(filteredChats, key = { it.chatId }) { resident ->
                     ChatResidentRowCard(
                         resident = resident,
+                        roleLabel = resident.role?.let { roleLabels[it] ?: it },
                         presetLabel = resident.preset?.let { presetLabels[it] ?: it },
                         avatarLabel = resident.avatar?.let { avatarLabels[it] ?: it },
                         onClick = { editingResident = resident }
@@ -220,6 +227,7 @@ fun ChatResidentsTab(
     editingResident?.let { target ->
         ChatResidentEditDialog(
             resident = target,
+            roleCatalog = roleCatalog,
             availableVoicePresets = availableVoicePresets,
             availableAvatars = availableAvatars,
             onSave = { patch, onDone -> onSaveResident(target.chatId, patch, onDone) },
@@ -232,6 +240,7 @@ fun ChatResidentsTab(
 @Composable
 private fun ChatResidentRowCard(
     resident: ChatResident,
+    roleLabel: String?,
     presetLabel: String?,
     avatarLabel: String?,
     onClick: () -> Unit
@@ -312,6 +321,28 @@ private fun ChatResidentRowCard(
                         )
                     }
                 }
+                if (resident.chatStatus != "active") {
+                    Text(
+                        text = if (resident.chatStatus == "archived") "アーカイブ済み" else "見つからない",
+                        color = MaterialTheme.colorScheme.error,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                if (resident.scope == "common") {
+                    Text(text = "共通話題", fontSize = 11.sp)
+                }
+                if (resident.isDefault) {
+                    Text(text = "既定", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                }
+                if (!resident.role.isNullOrBlank() && !resident.roleValid) {
+                    Text(
+                        text = "⚠ 未知のロール",
+                        color = MaterialTheme.colorScheme.error,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
                 Spacer(modifier = Modifier.weight(1f))
                 if (resident.blockedCount > 0) {
                     val timeHint = formatShortTime(resident.lastBlockedAt)
@@ -344,11 +375,11 @@ private fun ChatResidentRowCard(
                 ChatResidentMode.UNASSIGNED -> "発話停止中（タップして住人を割り当て）"
                 ChatResidentMode.SELECTED -> buildString {
                     append("選択中の声・アバターに追従")
-                    if (!resident.role.isNullOrBlank()) append(" / ${resident.role}")
+                    if (!roleLabel.isNullOrBlank()) append(" / $roleLabel")
                 }
                 ChatResidentMode.FIXED -> buildString {
                     append(presetLabel ?: "(声未指定)")
-                    if (!resident.role.isNullOrBlank()) append(" / ${resident.role}")
+                    if (!roleLabel.isNullOrBlank()) append(" / $roleLabel")
                     if (!avatarLabel.isNullOrBlank()) append(" / 姿: $avatarLabel")
                 }
             }
@@ -366,6 +397,7 @@ private fun ChatResidentRowCard(
 @Composable
 private fun ChatResidentEditDialog(
     resident: ChatResident,
+    roleCatalog: List<RoleCatalogEntry>,
     availableVoicePresets: List<VoicePreset>,
     availableAvatars: List<AvatarInfo>,
     onSave: (ChatResidentPatch, onDone: (Result<ChatResidentsSnapshot>) -> Unit) -> Unit,
@@ -381,7 +413,11 @@ private fun ChatResidentEditDialog(
         )
     }
     var avatar by remember(resident.chatId) { mutableStateOf(resident.avatar) }
-    var role by remember(resident.chatId) { mutableStateOf(resident.role ?: "") }
+    var role by remember(resident.chatId) { mutableStateOf(resident.role) }
+    var scope by remember(resident.chatId) { mutableStateOf(resident.scope) }
+    var exposeToSpace by remember(resident.chatId) { mutableStateOf(resident.exposeToSpace) }
+    var isDefault by remember(resident.chatId) { mutableStateOf(resident.isDefault) }
+    var roleExpanded by remember { mutableStateOf(false) }
     var voiceExpanded by remember { mutableStateOf(false) }
     var avatarExpanded by remember { mutableStateOf(false) }
     var submitting by remember { mutableStateOf(false) }
@@ -530,14 +566,113 @@ private fun ChatResidentEditDialog(
                         }
                     }
 
-                    OutlinedTextField(
-                        value = role,
-                        onValueChange = { if (it.length <= 32) role = it },
-                        label = { Text("ロール表示ラベル（任意・最大32文字）") },
-                        placeholder = { Text("例: 後輩 / 開発担当") },
-                        singleLine = true,
+                }
+
+                HorizontalDivider()
+                Text("ロール（住人）", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                val matchedRole = roleCatalog.firstOrNull { it.roleId == role }
+                val roleText = when {
+                    role == null -> "未設定"
+                    matchedRole != null && matchedRole.active -> matchedRole.displayName
+                    matchedRole != null -> "⚠ 無効化済み: ${matchedRole.displayName}"
+                    else -> "⚠ 未知のロール: $role（保持中）"
+                }
+                Box {
+                    OutlinedButton(
+                        onClick = { roleExpanded = true },
                         enabled = !submitting,
                         modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(roleText, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    DropdownMenu(
+                        expanded = roleExpanded,
+                        onDismissRequest = { roleExpanded = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("未設定") },
+                            onClick = { role = null; roleExpanded = false }
+                        )
+                        roleCatalog.filter { it.active }.forEach { entry ->
+                            DropdownMenuItem(
+                                text = { Text(entry.displayName) },
+                                onClick = {
+                                    role = entry.roleId
+                                    // 既定ボイス/アバターがあれば空欄時のみ補う
+                                    if (mode == ChatResidentMode.FIXED) {
+                                        entry.defaultVoice?.let { preset = it }
+                                        if (avatar == null) avatar = entry.defaultAvatar
+                                    }
+                                    roleExpanded = false
+                                }
+                            )
+                        }
+                        if (role != null && matchedRole == null) {
+                            DropdownMenuItem(
+                                text = { Text("⚠ 未知のロール: $role（保持）") },
+                                onClick = { roleExpanded = false }
+                            )
+                        }
+                    }
+                }
+                if (roleCatalog.none { it.active }) {
+                    Text(
+                        "ロール一覧がまだ同期されていません。Muse側から同期すると選べるようになります。",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+
+                Text("話題の範囲", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(
+                        selected = scope == "resident",
+                        onClick = { scope = "resident" },
+                        enabled = !submitting,
+                        label = { Text("住人の話題") }
+                    )
+                    FilterChip(
+                        selected = scope == "common",
+                        onClick = { scope = "common" },
+                        enabled = !submitting,
+                        label = { Text("共通話題（全住人）") }
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("街（MuseCity）に公開", fontSize = 13.sp)
+                        Text(
+                            "公開には有効なロールか共通話題が必要です",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = exposeToSpace,
+                        onCheckedChange = { exposeToSpace = it },
+                        enabled = !submitting
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("既定の話題にする", fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    Switch(
+                        checked = isDefault,
+                        onCheckedChange = { isDefault = it },
+                        enabled = !submitting
+                    )
+                }
+                if (resident.chatStatus != "active") {
+                    Text(
+                        if (resident.chatStatus == "archived") "このチャットはアーカイブ済みです（街には出ません）"
+                        else "このチャットは見つかりません（街には出ません）",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.error
                     )
                 }
 
@@ -596,7 +731,10 @@ private fun ChatResidentEditDialog(
                     errorMsg = null
                     submitting = true
                     val trimmedName = name.trim().takeIf { it.isNotEmpty() }
-                    val trimmedRole = role.trim().takeIf { it.isNotEmpty() }
+                    val selectedRole = if (mode == ChatResidentMode.UNASSIGNED) null else role
+                    // 公開要件を満たさない場合は自動で非公開にして保存を通す
+                    val roleActive = roleCatalog.any { it.roleId == selectedRole && it.active }
+                    val effectiveExpose = exposeToSpace && (scope == "common" || roleActive)
                     val patch = ChatResidentPatch(
                         name = trimmedName,
                         hasName = true,
@@ -606,8 +744,14 @@ private fun ChatResidentEditDialog(
                         hasPreset = true,
                         avatar = if (mode == ChatResidentMode.FIXED) avatar else null,
                         hasAvatar = true,
-                        role = if (mode == ChatResidentMode.UNASSIGNED) null else trimmedRole,
-                        hasRole = true
+                        role = selectedRole,
+                        hasRole = true,
+                        scope = scope,
+                        hasScope = true,
+                        isDefault = isDefault,
+                        hasIsDefault = true,
+                        exposeToSpace = effectiveExpose,
+                        hasExposeToSpace = true
                     )
                     onSave(patch) { res ->
                         submitting = false

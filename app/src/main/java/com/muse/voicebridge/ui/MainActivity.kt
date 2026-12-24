@@ -1649,7 +1649,7 @@ private fun SettingsDialog(
             val res = BridgeApiClient.fetchChatResidents(profile.baseUrl, profile.token)
             res.onSuccess { snap ->
                 BridgeEventBus.updateState {
-                    it.copy(chatResidents = snap.chats, unassignedChatCount = snap.unassignedCount)
+                    it.copy(chatResidents = snap.chats, roleCatalog = snap.roles, unassignedChatCount = snap.unassignedCount)
                 }
             }.onFailure { err ->
                 residentsError = err.message ?: "チャット住人の取得に失敗しました"
@@ -1983,6 +1983,7 @@ private fun SettingsDialog(
                     } else {
                         ChatResidentsTab(
                             chats = uiState.chatResidents,
+                            roleCatalog = uiState.roleCatalog,
                             unassignedCount = uiState.unassignedChatCount,
                             availableVoicePresets = uiState.availableVoicePresets,
                             availableAvatars = availableAvatars,
@@ -2003,6 +2004,7 @@ private fun SettingsDialog(
                                         BridgeEventBus.updateState {
                                             it.copy(
                                                 chatResidents = snap.chats,
+                                                roleCatalog = snap.roles,
                                                 unassignedChatCount = snap.unassignedCount
                                             )
                                         }
@@ -2024,6 +2026,7 @@ private fun SettingsDialog(
                                         BridgeEventBus.updateState {
                                             it.copy(
                                                 chatResidents = snap.chats,
+                                                roleCatalog = snap.roles,
                                                 unassignedChatCount = snap.unassignedCount
                                             )
                                         }

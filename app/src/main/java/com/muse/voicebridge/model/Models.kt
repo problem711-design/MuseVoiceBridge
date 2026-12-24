@@ -92,6 +92,15 @@ enum class ChatResidentFilter {
     APP_OWNED
 }
 
+/** ロールカタログ1件（Muse側からブリッジへ同期される正本）。 */
+data class RoleCatalogEntry(
+    val roleId: String,
+    val displayName: String,
+    val defaultVoice: String? = null,
+    val defaultAvatar: String? = null,
+    val active: Boolean = true
+)
+
 data class ChatResident(
     val chatId: String,
     val name: String? = null,
@@ -99,6 +108,13 @@ data class ChatResident(
     val preset: String? = null,
     val avatar: String? = null,
     val role: String? = null,
+    val scope: String = "resident",
+    val sortOrder: Int = 0,
+    val isDefault: Boolean = false,
+    val exposeToSpace: Boolean = true,
+    val chatStatus: String = "active",
+    val roleSource: String? = null,
+    val roleValid: Boolean = true,
     val assignmentSource: String? = null,
     val nameSource: String? = null,
     val presetValid: Boolean = true,
@@ -119,13 +135,22 @@ data class ChatResidentPatch(
     val avatar: String? = null,
     val hasAvatar: Boolean = false,
     val role: String? = null,
-    val hasRole: Boolean = false
+    val hasRole: Boolean = false,
+    val scope: String? = null,
+    val hasScope: Boolean = false,
+    val sortOrder: Int? = null,
+    val hasSortOrder: Boolean = false,
+    val isDefault: Boolean? = null,
+    val hasIsDefault: Boolean = false,
+    val exposeToSpace: Boolean? = null,
+    val hasExposeToSpace: Boolean = false
 )
 
 data class ChatResidentsSnapshot(
     val schemaVersion: Int = 1,
     val unassignedCount: Int = 0,
-    val chats: List<ChatResident> = emptyList()
+    val chats: List<ChatResident> = emptyList(),
+    val roles: List<RoleCatalogEntry> = emptyList()
 )
 
 fun filterAndSortChatResidents(
@@ -231,6 +256,7 @@ data class ServiceUiState(
     val logs: List<LogMessage> = emptyList(),
     val pendingApproval: ApprovalRequest? = null,
     val chatResidents: List<ChatResident> = emptyList(),
+    val roleCatalog: List<RoleCatalogEntry> = emptyList(),
     val unassignedChatCount: Int = 0
 )
 
