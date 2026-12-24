@@ -202,7 +202,10 @@ class MuseBridgeService : LifecycleService() {
                     .setContentType(C.AUDIO_CONTENT_TYPE_SPEECH)
                     .setUsage(C.USAGE_MEDIA)
                     .build(),
-true
+                // handleAudioFocus=false: 通知音で声が中断・ダッキング
+                // されないようにする（MuseCity会話中の通知対策）。
+                // 通知音は被るが、声は止まらない。
+                false
             )
             .build()
 
